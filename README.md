@@ -47,7 +47,7 @@ PYTHONPATH=src python3 -m print_concierge prepare \
   --archive-id 101 --printer-id 1 --material PLA --profile "0.20mm Standard"
 ```
 
-The built-in sandbox backend ships with a fixture A1 Mini (`id=1`) and archive item (`id=101`) and makes zero network or hardware calls.
+The built-in sandbox backend ships with a fixture A1 Mini (`id=1`, `0.4 mm` nozzle, `180×180×180 mm` build volume, loaded PLA AMS trays) and archive item (`id=101`) and makes zero network or hardware calls. Try `--material ABS` above to see the `filament_not_loaded` and `open_frame_high_temp_warning` guardrails fire immediately.
 
 ## Install or Run Directly
 
@@ -192,7 +192,8 @@ Additional policy allowlists (`PRINT_CONCIERGE_ALLOWED_USERS`, `PRINT_CONCIERGE_
 | Curated MCP tools | 12 | 12 | **14** (still 1 `destructiveHint=true`) |
 | CLI / MCP cold start & RSS | ~300–500 ms · ~65–90 MB | ~110 ms · ~27 MB RSS | **~110 ms · ~27 MB RSS** |
 | Peak RAM on 150 MB `.3mf` import | ~450 MB | ~4–8 MB | **~4–8 MB** (`SpooledTemporaryFile`) |
-| Docker image | ~180 MB (`slim`, root) | 75.8 MB (`alpine`, non-root) | **~76 MB** (`python:3.12-alpine`, non-root) |
+| Docker image | ~180 MB (`slim`, root) | 75.8 MB (`alpine`, non-root) | **76.1 MB** (`python:3.12-alpine`, non-root) |
+| Offline test suite (0 deps) | pytest only | 86 tests (`unittest`) | **112 tests** (`unittest`) |
 
 - **Model inspection & one-step URL import**: New `inspect_model` / `inspect-model` inspects Printables, MakerWorld, and Thingiverse URLs (or `(provider, model_id)`) for STL/G-code files, print duration, weight, license, non-Bambu G-code warnings, and MakerWorld download readiness; new `import_model_url` / `import-url` imports a pasted MakerWorld page URL or trusted Printables/Thingiverse direct file URL in one step.
 - **Hardware-aware maker guardrails**: Policy now checks AMS/external spool loading (`filament_not_loaded`), explicit nozzle diameter (`nozzle_size_mismatch`), build volume (`build_volume_mismatch`), and open-frame thermal warnings (`open_frame_high_temp_warning` covering A1, A1 mini, and P1P), each with optional deny toggles.
