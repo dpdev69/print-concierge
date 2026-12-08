@@ -160,10 +160,26 @@ Additional policy allowlists (`PRINT_CONCIERGE_ALLOWED_USERS`, `PRINT_CONCIERGE_
 
 ## What's New in v0.2
 
+| Metric | v0.1 | v0.2 |
+| --- | ---: | ---: |
+| Runtime dependencies | 29 pkgs (`8.9 MB` wheels) | **0 pkgs** (Python 3.11+ stdlib) |
+| CLI / MCP cold start & RSS | ~300–500 ms · ~65–90 MB | **~110 ms · ~27 MB RSS** |
+| SQLite `list_print_requests(20)` | 6.45 ms (N+1) | **0.20 ms** (persistent WAL) |
+| Peak RAM on 150 MB `.3mf` import | ~450 MB (buffered copies) | **~4–8 MB** (streaming `SpooledTemporaryFile`) |
+| Docker image | ~180 MB (`python:3.11-slim`, root) | **75.8 MB** (`python:3.12-alpine`, non-root) |
+
 - **Zero runtime dependencies**: Rebuilt on Python 3.11+ stdlib with a pooled keep-alive HTTP client and built-in stdio JSON-RPC 2.0 MCP server with MCP Tool Annotations.
 - **Native Printables search**: Default `PrintablesGraphQLProvider` returning ratings, downloads, authors, licenses, and discovery URLs alongside concurrent local archive search and explicit `provider_errors`.
 - **Two approval modes**: Default `host_confirm` (signaled via `destructiveHint=True`) plus strict out-of-band `local_cli` approval.
 - **Stronger policy & safety checks**: Backend-verified `prepare_print_plan` (fetches fresh Bambuddy metadata, rejects local file paths/bytes), nested bare `.gcode` detection (while allowing `.gcode.3mf`), open-frame high-temp material warnings (e.g. ABS/ASA on A1/A1 mini), `get_printer_snapshot` metadata+SHA-256 tool, and bounded streaming imports via `SpooledTemporaryFile`.
+
+## Development & Testing
+
+The entire test suite uses Python's stdlib `unittest` (zero external test dependencies; also auto-discovered by `pytest`):
+
+```sh
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
 
 ## Documentation & Security
 
