@@ -10,6 +10,7 @@ from typing import Any, TextIO
 
 from print_concierge import __version__
 from print_concierge import planner as print_planner
+from print_concierge import url_imports
 from print_concierge.audit import AuditLogger, redact_secrets
 from print_concierge.bambuddy import (
     BambuddyClient,
@@ -198,10 +199,17 @@ def get_printer_status(printer_id: str, *, client: Any = None) -> dict[str, Any]
     return {"id": str(printer_id), "status": "unknown"}
 
 
-def get_printer_snapshot(printer_id: str, *, client: Any = None) -> dict[str, Any]:
+def get_printer_snapshot(
+    printer_id: str, include_image: bool = False, *, client: Any = None
+) -> dict[str, Any]:
     if client is not None and hasattr(client, "get_snapshot"):
-        raw = client.get_snapshot(printer_id)
-        return dict(_strip_camera_urls(to_jsonable(dict(raw))))
+        raw = _call_get_snapshot(
+            client, printer_id, include_image=bool(include_image)
+        )
+        cleaned = dict(_strip_camera_urls(to_jsonable(dict(raw))))
+        if not include_image:
+            cleaned.pop("image_base64", None)
+        return cleaned
     return {"printer_id": str(printer_id), "status": "unavailable"}
 
 
@@ -229,6 +237,34 @@ def search_archive_or_models(
         return _execute_search_report(provider, query, limit=limit)
     finally:
         _close_quietly(owned_provider)
+        _close_quietly(owned_client)
+
+
+def inspect_model(
+    url: str | None = None,
+    provider: str | None = None,
+    model_id: str | None = None,
+    *,
+    client: Any = None,
+    printables_provider: Any = None,
+) -> dict[str, Any]:
+    owned_client: Any = None
+    try:
+        runtime_client = client
+        if runtime_client is None and _needs_bambuddy_client_for_inspect(
+            url=url, provider=provider
+        ):
+            owned_client = _default_bambuddy_client()
+            runtime_client = owned_client
+        details = url_imports.inspect_model(
+            url=url,
+            provider=provider,
+            model_id=model_id,
+            client=runtime_client,
+            printables_provider=printables_provider,
+        )
+        return dict(to_jsonable(details))
+    finally:
         _close_quietly(owned_client)
 
 
@@ -278,6 +314,41 @@ def import_public_candidate(
             folder_id=folder_id,
             slice_options=slice_options,
             slice_wait_seconds=slice_wait_seconds,
+            audit_logger=effective_audit_logger,
+        )
+        return dict(to_jsonable(imported))
+    finally:
+        _close_quietly(owned_client)
+
+
+def import_model_url(
+    url: str,
+    profile_id: int | str | None = None,
+    folder_id: int | str | None = None,
+    slice_options: Mapping[str, Any] | None = None,
+    slice_wait_seconds: float | None = None,
+    *,
+    client: Any = None,
+    downloader: Any = None,
+    audit_logger: AuditLogger | None | object = _UNSET,
+) -> dict[str, Any]:
+    owned_client: Any = None
+    try:
+        runtime_client = client
+        if runtime_client is None:
+            owned_client = _default_bambuddy_client()
+            runtime_client = owned_client
+        effective_audit_logger = (
+            AuditLogger.from_env() if audit_logger is _UNSET else audit_logger
+        )
+        imported = url_imports.import_model_url(
+            url,
+            client=runtime_client,
+            profile_id=profile_id,
+            folder_id=folder_id,
+            slice_options=slice_options,
+            slice_wait_seconds=slice_wait_seconds,
+            downloader=downloader,
             audit_logger=effective_audit_logger,
         )
         return dict(to_jsonable(imported))
@@ -597,13 +668,44 @@ class McpStdioServer:
                 },
             )
 
-        serialized = json.dumps(
-            to_jsonable(result), ensure_ascii=False, sort_keys=True
-        )
+        jsonable_result = to_jsonable(result)
+        if (
+            isinstance(jsonable_result, dict)
+            and isinstance(jsonable_result.get("image_base64"), str)
+            and jsonable_result["image_base64"] != ""
+        ):
+            image_base64 = jsonable_result["image_base64"]
+            metadata_without_base64 = {
+                key: value
+                for key, value in jsonable_result.items()
+                if key != "image_base64"
+            }
+            content_type = (
+                str(metadata_without_base64.get("content_type") or "").strip()
+                or "image/jpeg"
+            )
+            content: list[dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        metadata_without_base64, ensure_ascii=False, sort_keys=True
+                    ),
+                },
+                {
+                    "type": "image",
+                    "data": image_base64,
+                    "mimeType": content_type,
+                },
+            ]
+        else:
+            serialized = json.dumps(
+                jsonable_result, ensure_ascii=False, sort_keys=True
+            )
+            content = [{"type": "text", "text": serialized}]
         return _jsonrpc_result(
             msg_id,
             {
-                "content": [{"type": "text", "text": serialized}],
+                "content": content,
                 "isError": False,
             },
         )
@@ -654,7 +756,8 @@ class McpStdioServer:
                 name="get_printer_snapshot",
                 description=(
                     "Capture printer camera snapshot metadata and SHA-256 digest "
-                    "without exposing camera URLs."
+                    "without exposing camera URLs. Optionally include an MCP image "
+                    "block when PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true."
                 ),
                 input_schema={
                     "type": "object",
@@ -662,6 +765,14 @@ class McpStdioServer:
                         "printer_id": {
                             "type": "string",
                             "description": "Bambuddy printer ID.",
+                        },
+                        "include_image": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "If true and PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true, "
+                                "include the camera snapshot image block (max 2 MB)."
+                            ),
                         },
                     },
                     "required": ["printer_id"],
@@ -726,6 +837,47 @@ class McpStdioServer:
                 handler=self._tool_search_archive_or_models,
             ),
             _ToolSpec(
+                name="inspect_model",
+                description=(
+                    "Inspect a Printables, MakerWorld, or Thingiverse model URL or "
+                    "(provider, model_id) to view files, license, warnings, and "
+                    "import readiness."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Trusted HTTPS Printables, MakerWorld, or Thingiverse URL."
+                            ),
+                        },
+                        "provider": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Model provider when inspecting by model_id "
+                                "(printables, makerworld, or thingiverse)."
+                            ),
+                        },
+                        "model_id": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Numeric model ID when inspecting without a full URL."
+                            ),
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+                annotations={
+                    "title": "Inspect Model",
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": True,
+                },
+                handler=self._tool_inspect_model,
+            ),
+            _ToolSpec(
                 name="get_public_import_status",
                 description="Check Bambuddy public import capability status (e.g. MakerWorld).",
                 input_schema={
@@ -783,6 +935,53 @@ class McpStdioServer:
                     "openWorldHint": True,
                 },
                 handler=self._tool_import_public_candidate,
+            ),
+            _ToolSpec(
+                name="import_model_url",
+                description=(
+                    "Import a trusted MakerWorld model URL or Printables/Thingiverse "
+                    "direct file URL into the Bambuddy library with verification."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": (
+                                "Trusted HTTPS MakerWorld model URL or "
+                                "Printables/Thingiverse direct file URL."
+                            ),
+                        },
+                        "profile_id": {
+                            "type": ["integer", "string", "null"],
+                            "description": "Optional MakerWorld print profile ID.",
+                        },
+                        "folder_id": {
+                            "type": ["integer", "string", "null"],
+                            "description": "Optional Bambuddy library folder ID.",
+                        },
+                        "slice_options": {
+                            "type": ["object", "null"],
+                            "description": (
+                                "Optional Bambuddy slicer options for source files."
+                            ),
+                        },
+                        "slice_wait_seconds": {
+                            "type": ["number", "null"],
+                            "description": "Optional max seconds to wait for slicing.",
+                        },
+                    },
+                    "required": ["url"],
+                    "additionalProperties": False,
+                },
+                annotations={
+                    "title": "Import Model URL",
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": False,
+                    "openWorldHint": True,
+                },
+                handler=self._tool_import_model_url,
             ),
             _ToolSpec(
                 name="prepare_print_plan",
@@ -951,9 +1150,18 @@ class McpStdioServer:
         return get_printer_status(printer_id, client=self.context.client)
 
     def _tool_get_printer_snapshot(self, arguments: dict[str, Any]) -> Any:
-        _reject_unknown_args("get_printer_snapshot", arguments, ("printer_id",))
+        _reject_unknown_args(
+            "get_printer_snapshot", arguments, ("printer_id", "include_image")
+        )
         printer_id = _require_str(arguments, "printer_id")
-        return get_printer_snapshot(printer_id, client=self.context.client)
+        include_image_raw = arguments.get("include_image", False)
+        if not isinstance(include_image_raw, bool):
+            raise ValueError("include_image must be a boolean")
+        return get_printer_snapshot(
+            printer_id,
+            include_image=include_image_raw,
+            client=self.context.client,
+        )
 
     def _tool_list_slicer_presets(self, arguments: dict[str, Any]) -> Any:
         _reject_unknown_args("list_slicer_presets", arguments, ())
@@ -977,6 +1185,37 @@ class McpStdioServer:
             query,
             limit=limit,
             search_provider=self.context.search_provider,
+        )
+
+    def _tool_inspect_model(self, arguments: dict[str, Any]) -> Any:
+        _reject_unknown_args(
+            "inspect_model", arguments, ("url", "provider", "model_id")
+        )
+        url = arguments.get("url")
+        if url is not None and not isinstance(url, str):
+            raise ValueError("url must be a string")
+        provider = arguments.get("provider")
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("provider must be a string")
+        model_id_raw = arguments.get("model_id")
+        if model_id_raw is None:
+            model_id = None
+        elif isinstance(model_id_raw, bool) or not isinstance(
+            model_id_raw, (str, int)
+        ):
+            raise ValueError("model_id must be a string")
+        else:
+            model_id = str(model_id_raw)
+        active_client = (
+            self.context.client
+            if _needs_bambuddy_client_for_inspect(url=url, provider=provider)
+            else None
+        )
+        return inspect_model(
+            url=url,
+            provider=provider,
+            model_id=model_id,
+            client=active_client,
         )
 
     def _tool_get_public_import_status(self, arguments: dict[str, Any]) -> Any:
@@ -1003,6 +1242,32 @@ class McpStdioServer:
             profile_id=arguments.get("profile_id"),
             folder_id=arguments.get("folder_id"),
             slice_options=arguments.get("slice_options"),
+            slice_wait_seconds=arguments.get("slice_wait_seconds"),
+            client=self.context.client,
+            audit_logger=self.context.audit_logger,
+        )
+
+    def _tool_import_model_url(self, arguments: dict[str, Any]) -> Any:
+        _reject_unknown_args(
+            "import_model_url",
+            arguments,
+            (
+                "url",
+                "profile_id",
+                "folder_id",
+                "slice_options",
+                "slice_wait_seconds",
+            ),
+        )
+        url = _require_str(arguments, "url")
+        slice_options = arguments.get("slice_options")
+        if slice_options is not None and not isinstance(slice_options, Mapping):
+            raise ValueError("slice_options must be an object")
+        return import_model_url(
+            url,
+            profile_id=arguments.get("profile_id"),
+            folder_id=arguments.get("folder_id"),
+            slice_options=slice_options,
             slice_wait_seconds=arguments.get("slice_wait_seconds"),
             client=self.context.client,
             audit_logger=self.context.audit_logger,
@@ -1151,17 +1416,59 @@ def _search_provider(provider: Any, query: str, *, limit: int | None) -> list[An
     return list(results)[:limit]
 
 
+_CAMERA_URL_KEYS = frozenset(
+    {
+        "camera_url",
+        "cameraurl",
+        "rtsp_url",
+        "rtspurl",
+        "stream_url",
+        "streamurl",
+    }
+)
+
+
+def _call_get_snapshot(
+    client: Any, printer_id: str, *, include_image: bool
+) -> Any:
+    try:
+        return client.get_snapshot(printer_id, include_image=bool(include_image))
+    except TypeError as exc:
+        message = str(exc)
+        if "include_image" not in message and "unexpected keyword argument" not in message:
+            raise
+        return client.get_snapshot(printer_id)
+
+
+def _needs_bambuddy_client_for_inspect(
+    *, url: str | None = None, provider: str | None = None
+) -> bool:
+    if url is not None and str(url).strip():
+        try:
+            parsed = url_imports.parse_model_url(str(url))
+        except Exception:
+            return False
+        return parsed.get("provider") == "makerworld" and not parsed.get(
+            "is_direct_file"
+        )
+    return str(provider or "").strip().casefold() == "makerworld"
+
+
 def _strip_camera_urls(value: Any) -> Any:
     if isinstance(value, Mapping):
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
             normalized = str(key).lower().replace("-", "_")
-            if "camera_url" in normalized or normalized == "cameraurl":
+            if "camera_url" in normalized or normalized in _CAMERA_URL_KEYS:
                 continue
             cleaned[str(key)] = _strip_camera_urls(item)
         return cleaned
     if isinstance(value, (list, tuple)):
         return [_strip_camera_urls(item) for item in value]
+    if isinstance(value, str) and value.lstrip().lower().startswith(
+        ("rtsp://", "rtsps://")
+    ):
+        return "<redacted>"
     return value
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -110,11 +111,11 @@ class TestCli(unittest.TestCase):
             )
         return rc, out.getvalue(), err.getvalue()
 
-    def test_version_flag_prints_0_2_0_and_exits_zero(self) -> None:
+    def test_version_flag_prints_0_3_0_and_exits_zero(self) -> None:
         rc, stdout, stderr = self._run_cli(["--version"])
         self.assertEqual(rc, 0)
         self.assertEqual(stderr, "")
-        self.assertIn("0.2.0", stdout)
+        self.assertIn("0.3.0", stdout)
         self.assertEqual(stdout.strip(), f"print-concierge {__version__}")
 
     def test_subprocess_module_version_smoke_check(self) -> None:
@@ -131,7 +132,7 @@ class TestCli(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
-        self.assertIn("0.2.0", proc.stdout)
+        self.assertIn("0.3.0", proc.stdout)
 
     def test_lazy_archive_load_commands_never_fetch_archives(self) -> None:
         spy_client = _SpyNoArchiveClient()
@@ -142,8 +143,11 @@ class TestCli(unittest.TestCase):
             ["printers"],
             ["status", "1"],
             ["snapshot", "1"],
+            ["snapshot", "1", "--include-image"],
             ["slicer-presets"],
             ["import-status"],
+            ["inspect-model", "https://makerworld.com/en/models/12345"],
+            ["inspect-model", "https://www.thingiverse.com/thing:12345"],
             ["approvals", "list"],
             ["job-status", "sandbox-queue-1234"],
         ]
@@ -153,6 +157,118 @@ class TestCli(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(stderr, "")
                 json.loads(stdout)
+
+    def test_cli_snapshot_include_image_inspect_model_and_import_url(self) -> None:
+        sandbox_client = SandboxBambuddyClient()
+        self.addCleanup(sandbox_client.close)
+
+        # snapshot --include-image when disabled vs enabled
+        rc, out, err = self._run_cli(
+            ["snapshot", "1", "--include-image"],
+            env=self._sandbox_env({"PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES": "false"}),
+            client=sandbox_client,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        snap_disabled = json.loads(out)
+        self.assertNotIn("image_base64", snap_disabled)
+        self.assertIn("image_omitted_reason", snap_disabled)
+
+        rc, out, err = self._run_cli(
+            ["snapshot", "1", "--include-image"],
+            env=self._sandbox_env({"PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES": "true"}),
+            client=sandbox_client,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        snap_enabled = json.loads(out)
+        self.assertEqual(snap_enabled["content_type"], "image/png")
+        raw_png = base64.b64decode(snap_enabled["image_base64"], validate=True)
+        self.assertTrue(raw_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # inspect-model for Thingiverse works with zero Bambuddy env (no client needed)
+        rc, out, err = self._run_cli(
+            ["inspect-model", "https://www.thingiverse.com/thing:2789086"],
+            env={"PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED": "false"},
+            clear_bambuddy_env=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        tv = json.loads(out)
+        self.assertEqual(tv["provider"], "thingiverse")
+        self.assertEqual(tv["model_id"], "2789086")
+        self.assertIn("page_discovery_only", tv["warnings"])
+
+        # inspect-model by bare ID + --provider printables (mocked GraphQL)
+        class _MockPrintablesProvider:
+            def fetch_model_files(self, model_id: str) -> dict[str, Any]:
+                return {
+                    "id": str(model_id),
+                    "name": "Mock Holder",
+                    "slug": "mock-holder",
+                    "license": "CC-BY-4.0",
+                    "stls": [{"name": "holder.stl"}],
+                    "gcodes": [],
+                }
+
+            def close(self) -> None:
+                return None
+
+        with mock.patch(
+            "print_concierge.url_imports.PrintablesGraphQLProvider",
+            return_value=_MockPrintablesProvider(),
+        ):
+            rc, out, err = self._run_cli(
+                ["inspect-model", "55862", "--provider", "printables"],
+                env={"PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED": "false"},
+                clear_bambuddy_env=True,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        pr = json.loads(out)
+        self.assertEqual(pr["provider"], "printables")
+        self.assertEqual(pr["name"], "Mock Holder")
+        self.assertEqual(pr["stl_count"], 1)
+
+        # import-url for MakerWorld delegates cleanly through Bambuddy client
+        class _FakeMakerWorldClient(SandboxBambuddyClient):
+            def import_makerworld_model(
+                self,
+                *,
+                model_id: int,
+                profile_id: int | None = None,
+                folder_id: int | None = None,
+            ) -> dict[str, Any]:
+                uploaded = self.upload_library_file(
+                    filename=f"mw_{model_id}.gcode.3mf",
+                    content=b"MW-CLI-IMPORT",
+                    folder_id=folder_id,
+                )
+                return {
+                    "library_file_id": uploaded["id"],
+                    "profile_id": profile_id or 101,
+                    "folder_id": folder_id,
+                    "filename": uploaded["filename"],
+                }
+
+        mw_client = _FakeMakerWorldClient()
+        self.addCleanup(mw_client.close)
+        rc, out, err = self._run_cli(
+            [
+                "import-url",
+                "https://makerworld.com/en/models/999888#profileId-77",
+                "--folder-id",
+                "3",
+            ],
+            env=self._sandbox_env(),
+            client=mw_client,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        imported = json.loads(out)
+        self.assertEqual(imported["provider"], "bambuddy_library")
+        self.assertEqual(imported["metadata"]["makerworld_profile_id"], "77")
+        self.assertTrue(imported["file_hash"].startswith("sha256:"))
 
     def test_approvals_list_succeeds_with_no_bambuddy_env_and_zero_network(self) -> None:
         env = {

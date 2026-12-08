@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from print_concierge import __version__
+from print_concierge import url_imports
 from print_concierge.audit import AuditLogger
 from print_concierge.bambuddy import (
     BambuddyClient,
@@ -150,7 +151,15 @@ def main(
         elif args.command == "snapshot":
             active_client = get_client()
             if active_client and hasattr(active_client, "get_snapshot"):
-                snap = dict(active_client.get_snapshot(args.printer_id))
+                snap = dict(
+                    _call_get_snapshot(
+                        active_client,
+                        args.printer_id,
+                        include_image=bool(args.include_image),
+                    )
+                )
+                if not args.include_image:
+                    snap.pop("image_base64", None)
                 _emit(out, _strip_camera_urls(snap))
             else:
                 _emit(out, {"printer_id": args.printer_id, "status": "unavailable"})
@@ -276,6 +285,56 @@ def main(
                     audit_logger=get_audit_logger(),
                 ),
             )
+        elif args.command == "inspect-model":
+            target = str(args.target).strip()
+            is_url = target.startswith(("http://", "https://")) or "://" in target
+            if is_url:
+                active_client = (
+                    get_client()
+                    if _needs_bambuddy_client_for_inspect(url=target)
+                    else None
+                )
+                _emit(
+                    out,
+                    url_imports.inspect_model(
+                        url=target,
+                        client=active_client,
+                    ),
+                )
+            else:
+                resolved_provider = args.provider or "printables"
+                active_client = (
+                    get_client()
+                    if _needs_bambuddy_client_for_inspect(provider=resolved_provider)
+                    else None
+                )
+                _emit(
+                    out,
+                    url_imports.inspect_model(
+                        provider=resolved_provider,
+                        model_id=target,
+                        client=active_client,
+                    ),
+                )
+        elif args.command == "import-url":
+            active_client = get_client()
+            slice_options = (
+                json.loads(args.slice_options_json)
+                if args.slice_options_json
+                else None
+            )
+            _emit(
+                out,
+                url_imports.import_model_url(
+                    args.url,
+                    client=active_client,
+                    profile_id=args.profile_id,
+                    folder_id=args.folder_id,
+                    slice_options=slice_options,
+                    slice_wait_seconds=args.slice_wait_seconds,
+                    audit_logger=get_audit_logger(),
+                ),
+            )
         elif args.command == "import-status":
             active_client = get_client()
             if active_client and hasattr(active_client, "get_makerworld_status"):
@@ -343,6 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     snapshot = subparsers.add_parser("snapshot")
     snapshot.add_argument("printer_id")
+    snapshot.add_argument("--include-image", action="store_true")
 
     subparsers.add_parser("slicer-presets")
     subparsers.add_parser("archives")
@@ -372,6 +432,21 @@ def build_parser() -> argparse.ArgumentParser:
     import_public.add_argument("--folder-id", type=int)
     import_public.add_argument("--slice-options-json")
     import_public.add_argument("--slice-wait-seconds", type=float)
+
+    inspect_model_parser = subparsers.add_parser("inspect-model")
+    inspect_model_parser.add_argument("target")
+    inspect_model_parser.add_argument(
+        "--provider",
+        choices=("printables", "makerworld", "thingiverse"),
+        default=None,
+    )
+
+    import_url = subparsers.add_parser("import-url")
+    import_url.add_argument("url")
+    import_url.add_argument("--profile-id", type=int)
+    import_url.add_argument("--folder-id", type=int)
+    import_url.add_argument("--slice-options-json")
+    import_url.add_argument("--slice-wait-seconds", type=float)
 
     subparsers.add_parser("import-status")
 
@@ -523,17 +598,59 @@ def _default_search_provider(archive_provider: Any) -> CompositeSearchProvider:
     return CompositeSearchProvider(providers)
 
 
+_CAMERA_URL_KEYS = frozenset(
+    {
+        "camera_url",
+        "cameraurl",
+        "rtsp_url",
+        "rtspurl",
+        "stream_url",
+        "streamurl",
+    }
+)
+
+
+def _call_get_snapshot(
+    client: Any, printer_id: str, *, include_image: bool
+) -> Any:
+    try:
+        return client.get_snapshot(printer_id, include_image=bool(include_image))
+    except TypeError as exc:
+        message = str(exc)
+        if "include_image" not in message and "unexpected keyword argument" not in message:
+            raise
+        return client.get_snapshot(printer_id)
+
+
+def _needs_bambuddy_client_for_inspect(
+    *, url: str | None = None, provider: str | None = None
+) -> bool:
+    if url is not None and str(url).strip():
+        try:
+            parsed = url_imports.parse_model_url(str(url))
+        except Exception:
+            return False
+        return parsed.get("provider") == "makerworld" and not parsed.get(
+            "is_direct_file"
+        )
+    return str(provider or "").strip().casefold() == "makerworld"
+
+
 def _strip_camera_urls(value: Any) -> Any:
     if isinstance(value, Mapping):
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
             normalized = str(key).lower().replace("-", "_")
-            if "camera_url" in normalized or normalized == "cameraurl":
+            if "camera_url" in normalized or normalized in _CAMERA_URL_KEYS:
                 continue
             cleaned[str(key)] = _strip_camera_urls(item)
         return cleaned
     if isinstance(value, (list, tuple)):
         return [_strip_camera_urls(item) for item in value]
+    if isinstance(value, str) and value.lstrip().lower().startswith(
+        ("rtsp://", "rtsps://")
+    ):
+        return "<redacted>"
     return value
 
 

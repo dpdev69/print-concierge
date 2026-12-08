@@ -1,5 +1,5 @@
 name: print-concierge
-version: 0.2.0
+version: 0.3.0
 description: Hermes shim for zero-dependency Print Concierge MCP workflows.
 canonical_skill: ../../skills/print-concierge/SKILL.md
 entrypoint: handler.js
@@ -18,8 +18,10 @@ tools:
   - get_printer_snapshot
   - list_slicer_presets
   - search_archive_or_models
+  - inspect_model
   - get_public_import_status
   - import_public_candidate
+  - import_model_url
   - prepare_print_plan
   - create_print_request
   - get_print_request_status
@@ -36,6 +38,12 @@ safety:
   scoped_queue_request_only: true
   raw_bambuddy_start_pause_cancel_endpoints: absent
   policy_gated: true
+  maker_guardrails:
+    - filament_not_loaded
+    - nozzle_size_mismatch
+    - build_volume_mismatch
+    - open_frame_high_temp_warning
+  snapshot_images_opt_in_only: true
   audited: true
   capability_mode_controlled: true
   manual_start_by_default: true

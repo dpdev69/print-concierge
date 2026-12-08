@@ -1,17 +1,39 @@
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
+import struct
+import zlib
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, BinaryIO
 
 from print_concierge.bambuddy.client import (
+    MAX_SNAPSHOT_IMAGE_BYTES,
     BambuddyClient,
     BambuddyError,
     BambuddyNotFoundError,
+    snapshot_images_allowed,
 )
+
+
+def _build_1x1_png() -> bytes:
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\xd0\xd0\xd0")
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+_SANDBOX_PNG_BYTES: bytes = _build_1x1_png()
+_SNAPSHOT_IMAGES_DISABLED_REASON = (
+    "Set PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true to include camera image bytes"
+)
+_SNAPSHOT_IMAGE_TOO_LARGE_REASON = "Snapshot image exceeds 2 MB limit"
 
 
 SANDBOX_PRINTERS: tuple[dict[str, Any], ...] = (
@@ -21,6 +43,12 @@ SANDBOX_PRINTERS: tuple[dict[str, Any], ...] = (
         "name": "Sandbox A1 Mini",
         "model": "Bambu Lab A1 mini",
         "status": "idle",
+        "nozzle_diameter_mm": 0.4,
+        "build_volume_mm": [180, 180, 180],
+        "ams_trays": [
+            {"slot": "1", "material": "PLA", "color": "Matte White"},
+            {"slot": "2", "material": "PLA", "color": "Black"},
+        ],
         "sandbox": True,
     },
 )
@@ -119,13 +147,18 @@ class SandboxBambuddyClient:
 
     def get_printer_status(self, printer_id: str) -> dict[str, Any]:
         printer = self._find_printer(printer_id)
-        return {
+        status: dict[str, Any] = {
             "id": str(printer["id"]),
             "printer_id": str(printer["printer_id"]),
             "status": str(printer.get("status", "unknown")),
             "current_task": None,
             "sandbox": True,
         }
+        if "nozzle_diameter_mm" in printer:
+            status["nozzle_diameter_mm"] = printer["nozzle_diameter_mm"]
+        if "ams_trays" in printer:
+            status["ams_trays"] = copy.deepcopy(printer["ams_trays"])
+        return status
 
     def list_archives(self) -> list[dict[str, Any]]:
         return copy.deepcopy(list(self._archives))
@@ -184,20 +217,42 @@ class SandboxBambuddyClient:
         self._library_files[file_id] = copy.deepcopy(item)
         return copy.deepcopy(item)
 
-    def get_snapshot(self, printer_id: str) -> dict[str, Any]:
+    def get_snapshot(
+        self, printer_id: str, *, include_image: bool = False
+    ) -> dict[str, Any]:
         printer = self._find_printer(printer_id)
         resolved_id = str(printer.get("printer_id") or printer.get("id") or printer_id)
-        payload = f"sandbox-snapshot:{resolved_id}".encode("utf-8")
-        digest = hashlib.sha256(payload).hexdigest()
-        return {
+        if not include_image:
+            payload = f"sandbox-snapshot:{resolved_id}".encode("utf-8")
+            digest = hashlib.sha256(payload).hexdigest()
+            return {
+                "printer_id": resolved_id,
+                "snapshot_id": f"snap_{digest[:16]}",
+                "content_type": "image/jpeg",
+                "size_bytes": len(payload),
+                "sha256": digest,
+                "captured_at": _utc_now_iso(),
+                "sandbox": True,
+            }
+
+        png_bytes = _SANDBOX_PNG_BYTES
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        result: dict[str, Any] = {
             "printer_id": resolved_id,
             "snapshot_id": f"snap_{digest[:16]}",
-            "content_type": "image/jpeg",
-            "size_bytes": len(payload),
+            "content_type": "image/png",
+            "size_bytes": len(png_bytes),
             "sha256": digest,
             "captured_at": _utc_now_iso(),
             "sandbox": True,
         }
+        if not snapshot_images_allowed():
+            result["image_omitted_reason"] = _SNAPSHOT_IMAGES_DISABLED_REASON
+        elif len(png_bytes) > MAX_SNAPSHOT_IMAGE_BYTES:
+            result["image_omitted_reason"] = _SNAPSHOT_IMAGE_TOO_LARGE_REASON
+        else:
+            result["image_base64"] = base64.b64encode(png_bytes).decode("ascii")
+        return result
 
     def list_slicer_presets(self) -> dict[str, Any]:
         return copy.deepcopy(self._slicer_presets)

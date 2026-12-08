@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests (stdlib unittest, zero runtime deps)
+        env:
+          PYTHONPATH: src
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Bytecode compile check
+        run: python3 -m compileall -q src tests
+
+      - name: Lightweight secret-pattern check
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          patterns = [
+              ("openai_or_anthropic_key", re.compile(r"\b" + "sk-" + r"(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
+              ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+              ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("private_key_block", re.compile("-----BEGIN " + r"(?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+              ("rtsp_credentials", re.compile(r"rtsp://[^\s\"']+:[^\s\"']+@")),
+              ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b")),
+          ]
+
+          roots = [
+              pathlib.Path("src"),
+              pathlib.Path("docs"),
+              pathlib.Path("skills"),
+              pathlib.Path("packages"),
+              pathlib.Path(".env.example"),
+              pathlib.Path("README.md"),
+              pathlib.Path("SECURITY.md"),
+          ]
+
+          hits = []
+          for root in roots:
+              files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+              for path in files:
+                  text = path.read_text(encoding="utf-8", errors="ignore")
+                  for label, regex in patterns:
+                      if regex.search(text):
+                          hits.append(f"{path}: {label}")
+
+          if hits:
+              print("Secret pattern check failed:", file=sys.stderr)
+              for hit in hits:
+                  print(f"  - {hit}", file=sys.stderr)
+              sys.exit(1)
+          print("Secret pattern check passed (0 hits).")
+          PY
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t print-concierge:ci .
+
+      - name: Verify non-root user
+        run: |
+          ID_OUT="$(docker run --rm --entrypoint id print-concierge:ci)"
+          echo "$ID_OUT"
+          echo "$ID_OUT" | grep -q "uid=1000(concierge)"
+
+      - name: Verify CLI version (0.3.0)
+        run: |
+          VERSION_OUT="$(docker run --rm print-concierge:ci --version)"
+          echo "$VERSION_OUT"
+          echo "$VERSION_OUT" | grep -q "0.3.0"
+
+      - name: Verify sandbox printers command
+        run: |
+          docker run --rm \
+            -e PRINT_CONCIERGE_BAMBUDDY_BACKEND=sandbox \
+            -e PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED=false \
+            print-concierge:ci printers
+
+      - name: Verify non-root /data approvals list
+        run: |
+          docker run --rm \
+            -e PRINT_CONCIERGE_BAMBUDDY_BACKEND=sandbox \
+            -e PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED=false \
+            print-concierge:ci approvals list
+
+      - name: Verify MCP stdio initialize and tools/list (14 tools)
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          requests = "\n".join([
+              json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {
+                      "protocolVersion": "2025-03-26",
+                      "capabilities": {},
+                      "clientInfo": {"name": "ci-check", "version": "1.0"},
+                  },
+              }),
+              json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": 2,
+                  "method": "tools/list",
+                  "params": {},
+              }),
+          ]) + "\n"
+
+          proc = subprocess.run(
+              [
+                  "docker", "run", "-i", "--rm",
+                  "--entrypoint", "print-concierge-mcp",
+                  "-e", "PRINT_CONCIERGE_BAMBUDDY_BACKEND=sandbox",
+                  "-e", "PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED=false",
+                  "print-concierge:ci",
+              ],
+              input=requests,
+              text=True,
+              capture_output=True,
+              check=True,
+          )
+
+          lines = [line for line in proc.stdout.splitlines() if line.strip()]
+          assert len(lines) == 2, f"Expected 2 JSON-RPC responses, got {len(lines)}: {lines}"
+
+          init_resp = json.loads(lines[0])
+          assert init_resp["result"]["serverInfo"]["version"] == "0.3.0", init_resp
+
+          tools_resp = json.loads(lines[1])
+          tools = tools_resp["result"]["tools"]
+          assert len(tools) == 14, f"Expected 14 MCP tools, got {len(tools)}: {[t['name'] for t in tools]}"
+          print(f"MCP stdio verified: version=0.3.0, tools={len(tools)}")
+          PY

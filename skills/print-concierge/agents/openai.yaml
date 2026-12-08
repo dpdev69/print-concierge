@@ -1,5 +1,5 @@
 name: print-concierge
-version: 0.2.0
+version: 0.3.0
 summary: Zero-dependency Print Concierge skill package for safe Bambuddy 3D print workflows.
 skill: ../SKILL.md
 references:
@@ -24,6 +24,12 @@ safety:
   scoped_queue_request_only: true
   raw_bambuddy_start_pause_cancel_endpoints: absent
   policy_gated: true
+  maker_guardrails:
+    - filament_not_loaded
+    - nozzle_size_mismatch
+    - build_volume_mismatch
+    - open_frame_high_temp_warning
+  snapshot_images_opt_in_only: true
   audited: true
   capability_mode_controlled: true
   manual_start_by_default: true

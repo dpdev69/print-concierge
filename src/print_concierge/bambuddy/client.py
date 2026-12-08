@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import io
@@ -18,6 +19,18 @@ from print_concierge.http import (
     HttpTimeoutError,
     PooledHttpClient,
 )
+
+
+MAX_SNAPSHOT_IMAGE_BYTES = 2 * 1024 * 1024
+_SNAPSHOT_IMAGES_DISABLED_REASON = (
+    "Set PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true to include camera image bytes"
+)
+_SNAPSHOT_IMAGE_TOO_LARGE_REASON = "Snapshot image exceeds 2 MB limit"
+
+
+def snapshot_images_allowed() -> bool:
+    value = os.environ.get("PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES", "")
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 class BambuddyError(Exception):
@@ -45,9 +58,13 @@ class BambuddyClient:
         "camera_url",
         "cameraurl",
         "password",
+        "rtsp_url",
+        "rtspurl",
         "secret",
         "serial_number",
         "serialnumber",
+        "stream_url",
+        "streamurl",
         "token",
     }
     _ALLOWED_METHOD_PATHS = {
@@ -227,7 +244,9 @@ class BambuddyClient:
     def get_slice_job(self, job_id: str) -> Any:
         return self._request("GET", f"/api/v1/slice-jobs/{self._path_id(job_id)}")
 
-    def get_snapshot(self, printer_id: str) -> dict[str, Any]:
+    def get_snapshot(
+        self, printer_id: str, *, include_image: bool = False
+    ) -> dict[str, Any]:
         path = f"/api/v1/printers/{self._path_id(printer_id)}/camera/snapshot"
         response = self._raw_request("GET", path)
         self._check_response_status(response, path)
@@ -239,23 +258,44 @@ class BambuddyClient:
         )
         body = response.body or b""
 
+        parsed_json: dict[str, Any] | None = None
         if "json" in content_type:
             try:
-                parsed = response.json()
+                candidate = response.json()
             except (UnicodeDecodeError, ValueError):
-                parsed = None
-            if isinstance(parsed, dict):
-                return dict(self._redact_response(parsed))
+                candidate = None
+            if isinstance(candidate, dict):
+                parsed_json = candidate
         elif body.lstrip().startswith(b"{"):
             try:
-                parsed = json.loads(body.decode("utf-8"))
+                candidate = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
-                parsed = None
-            if isinstance(parsed, dict):
-                return dict(self._redact_response(parsed))
+                candidate = None
+            if isinstance(candidate, dict):
+                parsed_json = candidate
+
+        if parsed_json is not None:
+            redacted = dict(self._redact_response(parsed_json))
+            if not include_image:
+                redacted.pop("image_base64", None)
+                return redacted
+            if not snapshot_images_allowed():
+                redacted.pop("image_base64", None)
+                redacted["image_omitted_reason"] = _SNAPSHOT_IMAGES_DISABLED_REASON
+                return redacted
+            encoded = redacted.get("image_base64")
+            if isinstance(encoded, str):
+                try:
+                    decoded = base64.b64decode(encoded.encode("ascii"), validate=False)
+                except ValueError:
+                    decoded = b""
+                if len(decoded) > MAX_SNAPSHOT_IMAGE_BYTES:
+                    redacted.pop("image_base64", None)
+                    redacted["image_omitted_reason"] = _SNAPSHOT_IMAGE_TOO_LARGE_REASON
+            return redacted
 
         digest = hashlib.sha256(body).hexdigest()
-        return {
+        result: dict[str, Any] = {
             "printer_id": str(printer_id),
             "snapshot_id": f"snap_{digest[:16]}",
             "content_type": content_type,
@@ -263,6 +303,14 @@ class BambuddyClient:
             "sha256": digest,
             "captured_at": _utc_now_iso(),
         }
+        if include_image:
+            if not snapshot_images_allowed():
+                result["image_omitted_reason"] = _SNAPSHOT_IMAGES_DISABLED_REASON
+            elif len(body) > MAX_SNAPSHOT_IMAGE_BYTES:
+                result["image_omitted_reason"] = _SNAPSHOT_IMAGE_TOO_LARGE_REASON
+            else:
+                result["image_base64"] = base64.b64encode(body).decode("ascii")
+        return result
 
     def list_queue(self) -> Any:
         return self._request("GET", "/api/v1/queue/")
@@ -481,6 +529,10 @@ class BambuddyClient:
                 else cls._redact_response(item)
                 for key, item in value.items()
             }
+        if isinstance(value, str) and value.lstrip().lower().startswith(
+            ("rtsp://", "rtsps://")
+        ):
+            return "<redacted>"
         return value
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -36,8 +37,10 @@ EXPECTED_TOOLS = frozenset(
         "get_printer_snapshot",
         "list_slicer_presets",
         "search_archive_or_models",
+        "inspect_model",
         "get_public_import_status",
         "import_public_candidate",
+        "import_model_url",
         "prepare_print_plan",
         "create_print_request",
         "get_print_request_status",
@@ -53,6 +56,7 @@ READ_ONLY_TOOLS = frozenset(
         "get_printer_snapshot",
         "list_slicer_presets",
         "search_archive_or_models",
+        "inspect_model",
         "get_public_import_status",
         "prepare_print_plan",
         "get_print_request_status",
@@ -63,7 +67,9 @@ READ_ONLY_TOOLS = frozenset(
 OPEN_WORLD_TOOLS = frozenset(
     {
         "search_archive_or_models",
+        "inspect_model",
         "import_public_candidate",
+        "import_model_url",
     }
 )
 
@@ -167,6 +173,28 @@ class TestMcpDirectTools(unittest.TestCase):
         import_status = mcp_server.get_public_import_status(client=self.client)
         self.assertIn("makerworld", import_status)
         self.assertTrue(import_status["makerworld"]["can_download"])
+
+        inspected_mw = mcp_server.inspect_model(
+            url="https://makerworld.com/en/models/4242#profileId-99",
+            client=self.client,
+        )
+        self.assertEqual(inspected_mw["provider"], "makerworld")
+        self.assertEqual(inspected_mw["model_id"], "4242")
+        self.assertEqual(inspected_mw["profile_id"], 99)
+        self.assertTrue(inspected_mw["makerworld_status"]["can_download"])
+
+        from print_concierge.public_imports import DownloadedPublicFile
+
+        imported = mcp_server.import_model_url(
+            "https://files.printables.com/media/prints/1/part.gcode.3mf",
+            client=self.client,
+            downloader=lambda _url: DownloadedPublicFile(
+                content=b"DIRECT-3MF-DATA", filename="part.gcode.3mf"
+            ),
+            audit_logger=self.audit,
+        )
+        self.assertEqual(imported["provider"], "bambuddy_library")
+        self.assertTrue(imported["file_hash"].startswith("sha256:"))
 
     def test_direct_search_reports_results_and_redacted_provider_errors(self) -> None:
         provider = CompositeSearchProvider(
@@ -284,7 +312,7 @@ class TestMcpStdioServerProtocolAndLifecycle(unittest.TestCase):
             result = resp["result"]
             self.assertEqual(result["protocolVersion"], version)
             self.assertEqual(result["serverInfo"]["name"], "print-concierge")
-            self.assertEqual(result["serverInfo"]["version"], "0.2.0")
+            self.assertEqual(result["serverInfo"]["version"], "0.3.0")
             self.assertEqual(result["serverInfo"]["version"], __version__)
             self.assertIn("tools", result["capabilities"])
 
@@ -331,17 +359,17 @@ class TestMcpStdioServerProtocolAndLifecycle(unittest.TestCase):
         self.assertEqual(len(output_lines), 3)
         parsed = [json.loads(line) for line in output_lines]
         self.assertEqual([item["id"] for item in parsed], [1, 2, 3])
-        self.assertEqual(parsed[0]["result"]["serverInfo"]["version"], "0.2.0")
+        self.assertEqual(parsed[0]["result"]["serverInfo"]["version"], "0.3.0")
         self.assertEqual(parsed[1]["result"], {})
-        self.assertEqual(len(parsed[2]["result"]["tools"]), 12)
+        self.assertEqual(len(parsed[2]["result"]["tools"]), 14)
 
-    def test_tools_list_exact_twelve_tools_and_annotations(self) -> None:
+    def test_tools_list_exact_fourteen_tools_and_annotations(self) -> None:
         server, _, _ = self._make_server()
         resp = server.handle_message(_rpc("tools/list", {}, msg_id=10))
         assert resp is not None
         tools = resp["result"]["tools"]
         names = [tool["name"] for tool in tools]
-        self.assertEqual(len(names), 12)
+        self.assertEqual(len(names), 14)
         self.assertEqual(set(names), EXPECTED_TOOLS)
         self.assertTrue(FORBIDDEN_TOOLS.isdisjoint(set(names)))
 
@@ -370,6 +398,77 @@ class TestMcpStdioServerProtocolAndLifecycle(unittest.TestCase):
                 name == "queue_print_request",
                 f"Unexpected destructiveHint for {name}: {ann}",
             )
+
+    def test_snapshot_include_image_emits_multipart_content_without_duplicating_base64(
+        self,
+    ) -> None:
+        server, _, _ = self._make_server()
+
+        with mock.patch.dict(
+            os.environ, {"PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES": "false"}, clear=False
+        ):
+            res_disabled, payload_disabled = _call_tool(
+                server,
+                "get_printer_snapshot",
+                {"printer_id": "1", "include_image": True},
+                msg_id=101,
+            )
+            self.assertFalse(res_disabled["isError"])
+            self.assertEqual(len(res_disabled["content"]), 1)
+            assert isinstance(payload_disabled, dict)
+            self.assertNotIn("image_base64", payload_disabled)
+            self.assertIn("image_omitted_reason", payload_disabled)
+
+        with mock.patch.dict(
+            os.environ, {"PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES": "true"}, clear=False
+        ):
+            res_enabled, payload_enabled = _call_tool(
+                server,
+                "get_printer_snapshot",
+                {"printer_id": "1", "include_image": True},
+                msg_id=102,
+            )
+            self.assertFalse(res_enabled["isError"])
+            content = res_enabled["content"]
+            self.assertEqual(len(content), 2)
+            self.assertEqual(content[0]["type"], "text")
+            self.assertNotIn("image_base64", content[0]["text"])
+            assert isinstance(payload_enabled, dict)
+            self.assertNotIn("image_base64", payload_enabled)
+            self.assertEqual(payload_enabled["content_type"], "image/png")
+
+            image_block = content[1]
+            self.assertEqual(image_block["type"], "image")
+            self.assertEqual(image_block["mimeType"], "image/png")
+            raw_png = base64.b64decode(image_block["data"], validate=True)
+            self.assertTrue(raw_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_mcp_inspect_model_and_import_model_url_tools(self) -> None:
+        server, _, _ = self._make_server()
+
+        res, inspected = _call_tool(
+            server,
+            "inspect_model",
+            {"url": "https://makerworld.com/en/models/12345#profileId-678"},
+            msg_id=110,
+        )
+        self.assertFalse(res["isError"])
+        assert isinstance(inspected, dict)
+        self.assertEqual(inspected["provider"], "makerworld")
+        self.assertEqual(inspected["model_id"], "12345")
+        self.assertEqual(inspected["profile_id"], 678)
+        self.assertTrue(inspected["makerworld_status"]["can_download"])
+
+        # Printables page URL cannot be imported directly; returns clear error.
+        res_err, err_payload = _call_tool(
+            server,
+            "import_model_url",
+            {"url": "https://www.printables.com/model/55862-desk-mount"},
+            msg_id=111,
+        )
+        self.assertTrue(res_err["isError"])
+        assert isinstance(err_payload, dict)
+        self.assertIn("inspect_model", err_payload["error"])
 
     def test_full_sandbox_lifecycle_in_process(self) -> None:
         server, _, _ = self._make_server(approval_mode="host_confirm")
@@ -682,7 +781,7 @@ class TestMcpStdioServerProtocolAndLifecycle(unittest.TestCase):
         init_resp = recv()
         self.assertEqual(init_resp["id"], 1)
         self.assertEqual(init_resp["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.2.0")
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.0")
 
         send(_rpc("notifications/initialized", {}, msg_id=None))
         send(_rpc("ping", {}, msg_id=2))

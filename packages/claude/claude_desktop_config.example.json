@@ -8,7 +8,8 @@
         "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}",
         "PRINT_CONCIERGE_APPROVAL_MODE": "host_confirm",
         "PRINT_CONCIERGE_CAPABILITY_MODE": "queue_enabled",
-        "PRINT_CONCIERGE_BAMBUDDY_MANUAL_START": "true"
+        "PRINT_CONCIERGE_BAMBUDDY_MANUAL_START": "true",
+        "PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES": "false"
       }
     }
   }

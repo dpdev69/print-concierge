@@ -6,6 +6,10 @@ from types import MappingProxyType
 from typing import Any, Mapping, Tuple
 
 from print_concierge.audit import AuditLogger
+from print_concierge.guardrails import (
+    evaluate_hardware_guardrails,
+    extract_printer_hardware,
+)
 from print_concierge.models import (
     AuditEvent,
     ModelSearchResult as CanonicalModelSearchResult,
@@ -84,13 +88,42 @@ def prepare_print_plan(
         license=result.license,
         metadata=_freeze(model_metadata),
     )
+    printer_capabilities = dict(printer.get("capabilities") or {})
+    for hw_key in (
+        "ams_trays",
+        "loaded_materials",
+        "loaded_filaments",
+        "nozzle_diameter_mm",
+        "nozzle_diameter",
+        "build_volume_mm",
+        "is_open_frame",
+    ):
+        if hw_key not in printer_capabilities and printer.get(hw_key) is not None:
+            printer_capabilities[hw_key] = printer[hw_key]
+
     printer_info = PrinterInfo(
         printer_id=str(printer["id"]),
         display_name=str(printer["name"]),
         model=str(printer["model"]),
         current_status=str(printer["status"]) if printer.get("status") else None,
-        capabilities=_freeze(dict(printer.get("capabilities") or {})),
+        capabilities=_freeze(printer_capabilities),
     )
+
+    material_profile = f"{material['type']} / {profile['name']}"
+    slicer_settings_dict = {
+        "material": dict(material),
+        "profile": dict(profile),
+        "session_id": str(session_id),
+    }
+
+    guardrail_plan_payload: dict[str, Any] = {
+        "printer": printer_info.to_dict(),
+        "model": canonical_model.to_dict(),
+        "material_profile": material_profile,
+        "slicer_settings": slicer_settings_dict,
+    }
+    hw_reasons, hw_flags, _ = evaluate_hardware_guardrails(guardrail_plan_payload)
+    combined_risk_flags = _merge_risk_flags(_risk_flags(result), hw_flags, hw_reasons)
 
     return PrintPlan(
         job_id=job_id,
@@ -98,15 +131,9 @@ def prepare_print_plan(
         file_hash=file_hash,
         printer=printer_info,
         model=canonical_model,
-        material_profile=f"{material['type']} / {profile['name']}",
-        risk_flags=_risk_flags(result),
-        slicer_settings=_freeze(
-            {
-                "material": dict(material),
-                "profile": dict(profile),
-                "session_id": str(session_id),
-            }
-        ),
+        material_profile=material_profile,
+        risk_flags=combined_risk_flags,
+        slicer_settings=_freeze(slicer_settings_dict),
         estimated_grams=estimated_grams,
         estimated_minutes=estimated_minutes,
         transient_metadata=_freeze(
@@ -148,6 +175,14 @@ def prepare_print_plan_from_bambuddy(
     resolved_printer_id = str(
         printer_raw.get("printer_id") or printer_raw.get("id") or printer_id
     )
+    extracted_hw = extract_printer_hardware(printer_raw, status_raw)
+    capabilities = dict(printer_raw.get("capabilities") or {})
+    for hw_key, hw_val in extracted_hw.items():
+        if hw_val is not None and hw_val != []:
+            capabilities[hw_key] = hw_val
+        elif hw_key not in capabilities:
+            capabilities[hw_key] = hw_val
+
     printer_dict: dict[str, Any] = {
         "id": resolved_printer_id,
         "name": str(
@@ -159,7 +194,7 @@ def prepare_print_plan_from_bambuddy(
         "status": str(
             status_raw.get("status") or printer_raw.get("status") or "unknown"
         ),
-        "capabilities": dict(printer_raw.get("capabilities") or {}),
+        "capabilities": capabilities,
         "fresh": True,
         "provenance": "bambuddy",
     }
@@ -408,6 +443,8 @@ def _validate_fresh(name: str, data: Mapping[str, Any]) -> None:
 def _trusted_model_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
     allowed_keys = (
         "archive_id",
+        "bounding_box_mm",
+        "dimensions_mm",
         "estimated_grams",
         "estimated_minutes",
         "file_name",
@@ -417,17 +454,24 @@ def _trusted_model_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
         "library_file_id",
         "makerworld_model_id",
         "makerworld_profile_id",
+        "nozzle_diameter",
+        "nozzle_diameter_mm",
+        "printer_model",
         "source_type",
+        "target_printer",
         "verified",
         "was_existing",
     )
     raw = metadata.get("raw") if isinstance(metadata.get("raw"), Mapping) else {}
+    raw_meta = raw.get("metadata") if isinstance(raw.get("metadata"), Mapping) else {}
     extracted: dict[str, Any] = {}
     for key in allowed_keys:
         if key in metadata and metadata[key] is not None:
             extracted[key] = metadata[key]
         elif key in raw and raw[key] is not None:
             extracted[key] = raw[key]
+        elif key in raw_meta and raw_meta[key] is not None:
+            extracted[key] = raw_meta[key]
     if "file_name" not in extracted and raw.get("filename"):
         extracted["file_name"] = raw["filename"]
     return extracted
@@ -518,6 +562,26 @@ def _risk_flags(selected: ModelSearchResult) -> Tuple[RiskFlag, ...]:
         )
         for label in dict.fromkeys(labels)
     )
+
+
+def _merge_risk_flags(
+    existing: Tuple[RiskFlag, ...],
+    hw_flags: list[str],
+    hw_reasons: list[str],
+) -> Tuple[RiskFlag, ...]:
+    merged: list[RiskFlag] = list(existing)
+    seen = {flag.label for flag in existing}
+    for idx, label in enumerate(hw_flags):
+        if label in seen:
+            continue
+        seen.add(label)
+        detail = (
+            hw_reasons[idx]
+            if idx < len(hw_reasons)
+            else "Generated by hardware guardrail check."
+        )
+        merged.append(RiskFlag(label=label, severity="warning", detail=detail))
+    return tuple(merged)
 
 
 def _stable_job_id(

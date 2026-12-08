@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
+import os
 import unittest
+from unittest import mock
 
 from print_concierge.bambuddy import (
     BambuddyError,
@@ -30,10 +33,15 @@ class SandboxBambuddyClientTests(unittest.TestCase):
 
         printer = self.client.get_printer("1")
         self.assertEqual(printer["model"], "Bambu Lab A1 mini")
+        self.assertEqual(printer["nozzle_diameter_mm"], 0.4)
+        self.assertEqual(printer["build_volume_mm"], [180, 180, 180])
+        self.assertEqual(len(printer["ams_trays"]), 2)
 
         status = self.client.get_printer_status("1")
         self.assertEqual(status["printer_id"], "1")
         self.assertEqual(status["status"], "idle")
+        self.assertEqual(status["nozzle_diameter_mm"], 0.4)
+        self.assertEqual(len(status["ams_trays"]), 2)
         self.assertTrue(status["sandbox"])
 
         with self.assertRaises(BambuddyNotFoundError):
@@ -100,6 +108,23 @@ class SandboxBambuddyClientTests(unittest.TestCase):
         self.assertEqual(snap["content_type"], "image/jpeg")
         self.assertGreater(snap["size_bytes"], 0)
         self.assertTrue(snap["sandbox"])
+        self.assertNotIn("image_base64", snap)
+
+        with mock.patch.dict(
+            os.environ, {"PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES": "false"}, clear=False
+        ):
+            disabled = self.client.get_snapshot("1", include_image=True)
+            self.assertNotIn("image_base64", disabled)
+            self.assertIn("image_omitted_reason", disabled)
+
+        with mock.patch.dict(
+            os.environ, {"PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES": "true"}, clear=False
+        ):
+            enabled = self.client.get_snapshot("1", include_image=True)
+            self.assertEqual(enabled["content_type"], "image/png")
+            raw_png = base64.b64decode(enabled["image_base64"], validate=True)
+            self.assertTrue(raw_png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(enabled["size_bytes"], len(raw_png))
 
         with self.assertRaises(BambuddyNotFoundError):
             self.client.get_snapshot("999")

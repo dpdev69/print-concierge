@@ -1,6 +1,6 @@
 # Claude Setup
 
-Connect Claude Desktop or Claude Code to Print Concierge's built-in zero-dependency stdio MCP server. Claude only handles natural-language chat; Print Concierge enforces policy, verification, approval mode, and secret redaction locally.
+Connect Claude Desktop or Claude Code to Print Concierge's built-in zero-dependency stdio MCP server. Claude only handles natural-language chat; Print Concierge enforces policy, maker hardware guardrails, verification, approval mode, and secret redaction locally.
 
 ## MCP Server Configuration
 
@@ -42,6 +42,8 @@ Or zero-install directly from a cloned repo (Python 3.11+ stdlib only):
 }
 ```
 
+To let Claude visually inspect the build plate via `get_printer_snapshot(include_image=True)`, explicitly add `"PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES": "true"` to `"env"` (defaults to `"false"`; images are capped at 2 MB and camera RTSP URLs are never exposed).
+
 ## Skill Installation
 
 Copy or symlink [`packages/claude/SKILL.md`](../packages/claude/SKILL.md) (which points to the canonical [`skills/print-concierge/SKILL.md`](../skills/print-concierge/SKILL.md)) into your Claude skills directory.
@@ -51,4 +53,4 @@ Copy or symlink [`packages/claude/SKILL.md`](../packages/claude/SKILL.md) (which
 - Do not load broad `bambuddy-mcp` tools in the same Claude profile.
 - Keep `queue_print_request` on per-call confirmation (advertised automatically via `destructiveHint=True`).
 - For strict out-of-band approval where Claude cannot submit a job until you approve it in a local terminal, set `PRINT_CONCIERGE_APPROVAL_MODE=local_cli` and approve with `print-concierge approvals approve <request_id>`.
-- Print Concierge exposes exactly 12 tools (`list_printers`, `get_printer_status`, `get_printer_snapshot`, `list_slicer_presets`, `search_archive_or_models`, `get_public_import_status`, `import_public_candidate`, `prepare_print_plan`, `create_print_request`, `get_print_request_status`, `queue_print_request`, `get_job_status`) and no raw `start_print`, `pause`, or `cancel` endpoints.
+- Print Concierge exposes exactly 14 tools (`list_printers`, `get_printer_status`, `get_printer_snapshot`, `list_slicer_presets`, `search_archive_or_models`, `inspect_model`, `get_public_import_status`, `import_public_candidate`, `import_model_url`, `prepare_print_plan`, `create_print_request`, `get_print_request_status`, `queue_print_request`, `get_job_status`) and no raw `start_print`, `pause`, or `cancel` endpoints.

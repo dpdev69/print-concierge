@@ -190,10 +190,19 @@ class PrintablesGraphQLProvider(SearchProvider):
                     gcode_item["warnings"] = existing
                 gcodes.append(gcode_item)
 
+        resolved_id = str(print_obj.get("id") or model_id_str)
+        slug = str(print_obj.get("slug") or "").strip()
+        model_url = (
+            f"https://www.printables.com/model/{resolved_id}-{slug}"
+            if slug
+            else f"https://www.printables.com/model/{resolved_id}"
+        )
+
         return {
-            "id": str(print_obj.get("id") or model_id_str),
+            "id": resolved_id,
             "name": print_obj.get("name"),
             "slug": print_obj.get("slug"),
+            "url": model_url,
             "license": dict(license_obj) if license_obj is not None else None,
             "stls": stls,
             "gcodes": gcodes,

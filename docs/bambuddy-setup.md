@@ -11,8 +11,8 @@ Print Concierge connects to a local or private-network [Bambuddy](https://github
 
 ## What Print Concierge Calls in Bambuddy
 
-- **Read**: List printers, printer status, redacted camera snapshot bytes (returned to callers only as metadata + SHA-256), archives, library file metadata, slicer presets, MakerWorld import status, and queue/job status.
-- **Import / Slice**: MakerWorld import through Bambuddy (requires Bambuddy's MakerWorld integration and download credentials), plus uploading and slicing verified public files with explicit presets from `list_slicer_presets`.
+- **Read**: List printers, printer status & hardware telemetry (AMS trays, external spool, nozzle diameter, printer model), redacted camera snapshot bytes (returned as metadata + SHA-256 by default, or with an opt-in MCP `image` block capped at 2 MB when `PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true`, never exposing camera RTSP URLs), archives, library file metadata, slicer presets, MakerWorld import status, and queue/job status.
+- **Import / Slice**: MakerWorld import through Bambuddy (via `import_public_candidate` or one-step `import_model_url`, requiring Bambuddy's MakerWorld integration and download credentials), plus uploading and slicing verified public files with explicit presets from `list_slicer_presets`.
 - **Scoped Queue**: Submits only an approved, policy-checked Print Concierge request bound to a verified `archive_id` or `library_file_id` with `manual_start=true` by default.
 
 Print Concierge's HTTP allowlist intentionally omits `start_print`, `pause`, and `cancel` endpoints. Physical start and emergency pause/cancel stay in Bambuddy and on the printer.

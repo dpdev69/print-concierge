@@ -1,10 +1,40 @@
 [project]
 name = "print-concierge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-dependency local CLI & MCP safety gateway for Bambuddy 3D printing workflows."
 readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Daghan Percinel"}]
 requires-python = ">=3.11"
 dependencies = []
+keywords = [
+    "3d-printing",
+    "bambu-lab",
+    "bambuddy",
+    "mcp",
+    "cli",
+    "self-hosted",
+    "safety",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Manufacturing",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Home Automation",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/dpdev69/print-concierge"
+Repository = "https://github.com/dpdev69/print-concierge"
+Issues = "https://github.com/dpdev69/print-concierge/issues"
 
 [project.optional-dependencies]
 dev = [

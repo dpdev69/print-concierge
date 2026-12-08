@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass, field
 from typing import Any
+
+from print_concierge.guardrails import evaluate_hardware_guardrails
 
 
 CAPABILITY_MODES = frozenset({"search_only", "prepare_only", "queue_enabled", "admin"})
 APPROVAL_MODES = frozenset({"host_confirm", "local_cli"})
-_OPEN_FRAME_RE = re.compile(r"\ba1(?:\s*mini)?\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,9 @@ class PolicyConfig:
     )
     max_duration_minutes: int | None = 8 * 60
     deny_long_duration_jobs: bool = False
+    deny_unloaded_filament: bool = False
+    deny_nozzle_mismatch: bool = False
+    deny_build_volume_mismatch: bool = False
     allowed_users: frozenset[str] | set[str] | None = None
     allowed_chats: frozenset[str] | set[str] | None = None
     allowed_printers: frozenset[str] | set[str] | None = None
@@ -57,6 +60,15 @@ class PolicyConfig:
             allowed_printers=_csv_env("PRINT_CONCIERGE_ALLOWED_PRINTERS"),
             deny_long_duration_jobs=_bool_env(
                 "PRINT_CONCIERGE_DENY_LONG_DURATION_JOBS", default=False
+            ),
+            deny_unloaded_filament=_bool_env(
+                "PRINT_CONCIERGE_DENY_UNLOADED_FILAMENT", default=False
+            ),
+            deny_nozzle_mismatch=_bool_env(
+                "PRINT_CONCIERGE_DENY_NOZZLE_MISMATCH", default=False
+            ),
+            deny_build_volume_mismatch=_bool_env(
+                "PRINT_CONCIERGE_DENY_BUILD_VOLUME_MISMATCH", default=False
             ),
             allow_raw_gcode=_bool_env("PRINT_CONCIERGE_ALLOW_RAW_GCODE", default=False),
             require_snapshot_for_remote=_bool_env(
@@ -128,13 +140,16 @@ class PolicyEngine:
         if material in self.config.high_temp_materials:
             reasons.append(f"Material {material} requires high-temperature handling.")
             risk_flags.append("high_temp_material")
-            printer_model = self._printer_model(plan)
-            if printer_model and _OPEN_FRAME_RE.search(printer_model):
-                reasons.append(
-                    f"High-temperature material {material} on open-frame printer "
-                    f"{printer_model!r} is not recommended without an enclosure."
-                )
-                risk_flags.append("open_frame_high_temp_warning")
+
+        hw_reasons, hw_flags, _ = evaluate_hardware_guardrails(
+            plan,
+            high_temp_materials=self.config.high_temp_materials,
+        )
+        for idx, flag in enumerate(hw_flags):
+            if flag not in risk_flags:
+                risk_flags.append(flag)
+                if idx < len(hw_reasons):
+                    reasons.append(hw_reasons[idx])
 
         estimated_minutes = self._duration_minutes(plan)
         max_minutes = self.config.max_duration_minutes
@@ -164,6 +179,12 @@ class PolicyEngine:
         }
         if self.config.deny_long_duration_jobs:
             denying_flags.add("long_duration")
+        if self.config.deny_unloaded_filament:
+            denying_flags.add("filament_not_loaded")
+        if self.config.deny_nozzle_mismatch:
+            denying_flags.add("nozzle_size_mismatch")
+        if self.config.deny_build_volume_mismatch:
+            denying_flags.add("build_volume_mismatch")
 
         allowed = not any(flag in denying_flags for flag in risk_flags)
         return PolicyDecision(allowed=allowed, reasons=reasons, risk_flags=risk_flags)

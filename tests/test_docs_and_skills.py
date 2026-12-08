@@ -15,8 +15,10 @@ EXPECTED_MCP_TOOLS = (
     "get_printer_snapshot",
     "list_slicer_presets",
     "search_archive_or_models",
+    "inspect_model",
     "get_public_import_status",
     "import_public_candidate",
+    "import_model_url",
     "prepare_print_plan",
     "create_print_request",
     "get_print_request_status",
@@ -57,12 +59,12 @@ REMOVED_LEGACY_FILES = (
 )
 
 REAL_SECRET_PATTERNS = (
-    ("openai_or_anthropic_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
+    ("openai_or_anthropic_key", re.compile(r"\b" + "sk-" + r"(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     (
         "private_key_block",
-        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+        re.compile("-----BEGIN " + r"(?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
     ),
     ("rtsp_credentials", re.compile(r"rtsp://[^\s\"']+:[^\s\"']+@")),
     ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b")),
@@ -83,12 +85,40 @@ def _iter_repo_text_files(paths: tuple[str, ...]) -> list[Path]:
 
 
 class TestDocsAndSkills(unittest.TestCase):
-    def test_pyproject_version_and_zero_runtime_dependencies(self) -> None:
+    def test_pyproject_version_license_and_zero_runtime_dependencies(self) -> None:
         pyproject_path = REPO_ROOT / "pyproject.toml"
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         project = data["project"]
-        self.assertEqual(project["version"], "0.2.0")
+        self.assertEqual(project["version"], "0.3.0")
         self.assertEqual(project["dependencies"], [])
+        self.assertEqual(project["license"], {"text": "MIT"})
+
+        license_path = REPO_ROOT / "LICENSE"
+        self.assertTrue(license_path.is_file(), "Missing LICENSE file")
+        license_text = license_path.read_text(encoding="utf-8")
+        self.assertIn("MIT License", license_text)
+        self.assertIn("Daghan Percinel", license_text)
+
+    def test_github_ci_and_release_workflows_exist_with_expected_jobs(self) -> None:
+        ci_path = REPO_ROOT / ".github/workflows/ci.yml"
+        release_path = REPO_ROOT / ".github/workflows/release.yml"
+        self.assertTrue(ci_path.is_file(), "Missing .github/workflows/ci.yml")
+        self.assertTrue(release_path.is_file(), "Missing .github/workflows/release.yml")
+
+        ci_text = ci_path.read_text(encoding="utf-8")
+        self.assertRegex(ci_text, r"(?m)^\s{2}test:\s*$")
+        self.assertRegex(ci_text, r"(?m)^\s{2}docker:\s*$")
+        self.assertIn("unittest discover -s tests", ci_text)
+        self.assertIn("compileall", ci_text)
+        self.assertIn("0.3.0", ci_text)
+        self.assertIn("14", ci_text)
+
+        release_text = release_path.read_text(encoding="utf-8")
+        self.assertRegex(release_text, r"(?m)^\s{2}build-and-test:\s*$")
+        self.assertRegex(release_text, r"(?m)^\s{2}pypi-publish:\s*$")
+        self.assertRegex(release_text, r"(?m)^\s{2}github-release:\s*$")
+        self.assertIn("pypa/gh-action-pypi-publish@release/v1", release_text)
+        self.assertIn("softprops/action-gh-release@v2", release_text)
 
     def test_removed_legacy_files_do_not_exist(self) -> None:
         for rel in REMOVED_LEGACY_FILES:
@@ -130,7 +160,8 @@ class TestDocsAndSkills(unittest.TestCase):
             cfg["mcpServers"]["print-concierge"]["command"], "print-concierge-mcp"
         )
 
-    def test_skills_and_packages_advertise_only_real_twelve_tools(self) -> None:
+    def test_skills_and_packages_advertise_only_real_fourteen_tools(self) -> None:
+        self.assertEqual(len(EXPECTED_MCP_TOOLS), 14)
         skill_and_pkg_files = _iter_repo_text_files(("skills", "packages"))
         self.assertTrue(skill_and_pkg_files)
 
@@ -144,6 +175,7 @@ class TestDocsAndSkills(unittest.TestCase):
                 )
 
         contract_files = (
+            "README.md",
             "skills/print-concierge/SKILL.md",
             "skills/print-concierge/references/workflow.md",
             "packages/claude/SKILL.md",
@@ -186,6 +218,7 @@ class TestDocsAndSkills(unittest.TestCase):
                 "docs",
                 "skills",
                 "packages",
+                ".github",
                 ".env.example",
                 "README.md",
                 "SECURITY.md",

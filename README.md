@@ -1,8 +1,13 @@
 # Print Concierge
 
+[![CI](https://github.com/dpdev69/print-concierge/actions/workflows/ci.yml/badge.svg)](https://github.com/dpdev69/print-concierge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20runtime-brightgreen.svg)](pyproject.toml)
+
 Zero-dependency local CLI and MCP safety gateway for [Bambuddy](https://github.com/maziggy/bambuddy) 3D printing workflows.
 
-Print Concierge runs on Python 3.11+ standard library only (`dependencies = []`) — no `httpx`, `pydantic`, `mcp` SDK, `cryptography`, or `uvicorn`. It lets you search models, verify and import printable files, build policy-checked print plans, and submit request-bound queue jobs to Bambuddy without exposing raw printer control or credentials.
+Print Concierge runs on Python 3.11+ standard library only (`dependencies = []`) — no `httpx`, `pydantic`, `mcp` SDK, `cryptography`, or `uvicorn`. It lets you search or inspect models by URL, verify and import printable files, run maker hardware guardrails (AMS filament, nozzle diameter, build volume, open-frame thermal checks), optionally inspect a visual bed snapshot, and submit request-bound queue jobs to Bambuddy without exposing raw printer control or credentials.
 
 ## Where AI is (and isn't) involved
 
@@ -17,9 +22,9 @@ Print Concierge runs on Python 3.11+ standard library only (`dependencies = []`)
 ```mermaid
 flowchart LR
     CLI["Standalone CLI<br/>(0% AI)"] --> Runtime["Print Concierge Runtime<br/>stdlib Python 3.11+ · WAL SQLite · JSONL audit"]
-    Host["Optional MCP Host<br/>Claude · Codex · Cursor · Hermes · OpenClaw"] --> MCP["Built-in stdio MCP Server<br/>12 curated tools · MCP Tool Annotations"]
+    Host["Optional MCP Host<br/>Claude · Codex · Cursor · Hermes · OpenClaw"] --> MCP["Built-in stdio MCP Server<br/>14 curated tools · MCP Tool Annotations"]
     MCP --> Runtime
-    Runtime --> Policy["Policy & Approval Gate<br/>capability_mode · approval_mode · risk checks"]
+    Runtime --> Policy["Policy & Maker Guardrails<br/>AMS · nozzle · build volume · thermal · approval_mode"]
     Policy --> Client["Allowlisted Bambuddy Client<br/>pooled keep-alive HTTP · secret redaction"]
     Client --> Bambuddy["Bambuddy"]
     Bambuddy --> Printer["Bambu Lab Printer<br/>(manual_start=true)"]
@@ -71,7 +76,12 @@ set -a && source .env && set +a
 print-concierge printers
 print-concierge status 1
 print-concierge snapshot 1
+# Optional visual bed check (requires PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true):
+print-concierge snapshot 1 --include-image
+
 print-concierge search "desk headphone hook" --limit 5
+print-concierge inspect-model "https://www.printables.com/model/55862-desk-mount-headphone-holder-mount-clamp"
+print-concierge import-url "https://makerworld.com/en/models/12345"
 print-concierge slicer-presets
 
 # Prepare a verified plan from Bambuddy, create a pending request, and queue it
@@ -85,7 +95,7 @@ print-concierge queue-request "$REQ_ID"
 # print-concierge approvals approve "$REQ_ID" --queue
 ```
 
-CLI subcommands: `search`, `printers`, `status`, `snapshot`, `slicer-presets`, `archives`, `prepare`, `prepare-selected`, `import-public`, `import-status`, `request-print`, `queue-request`, `job-status`, `approvals {list,show,approve,reject}`, plus `--version`.
+CLI subcommands: `search`, `inspect-model`, `import-url`, `printers`, `status`, `snapshot`, `slicer-presets`, `archives`, `prepare`, `prepare-selected`, `import-public`, `import-status`, `request-print`, `queue-request`, `job-status`, `approvals {list,show,approve,reject}`, plus `--version`.
 
 ## Universal Agent Skill & MCP Server
 
@@ -110,24 +120,36 @@ Add to Claude Desktop, Claude Code, Cursor, Codex, Hermes, or OpenClaw:
 
 Or zero-install directly from a clone: `"command": "python3"`, `"args": ["-m", "print_concierge.mcp"]`, with `"PYTHONPATH": "/path/to/print-concierge/src"` in `"env"`.
 
-### The 12 Curated MCP Tools
+### The 14 Curated MCP Tools
 
 | Tool | Annotations | Purpose |
 | --- | --- | --- |
 | `list_printers` | `readOnlyHint` | List Bambuddy printers (redacted) |
-| `get_printer_status` | `readOnlyHint` | Read printer state and active task |
-| `get_printer_snapshot` | `readOnlyHint` | Fetch snapshot metadata + SHA-256 (no camera URLs) |
+| `get_printer_status` | `readOnlyHint` | Read printer state, active task, and hardware summary |
+| `get_printer_snapshot` | `readOnlyHint` | Fetch snapshot metadata + SHA-256; optional `include_image=True` returns an MCP `image` block when `PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true` (max 2 MB, never exposes camera RTSP URLs) |
 | `list_slicer_presets` | `readOnlyHint` | List Bambuddy printer/process/filament presets |
 | `search_archive_or_models` | `readOnlyHint`, `openWorldHint` | Concurrent Bambuddy archive + Printables search with `provider_errors` |
+| `inspect_model` | `readOnlyHint`, `openWorldHint` | Inspect a Printables/MakerWorld/Thingiverse URL or `(provider, model_id)` for STL/G-code files, print duration, weight, license, non-Bambu G-code warnings, and MakerWorld download readiness |
 | `get_public_import_status` | `readOnlyHint` | Check MakerWorld download readiness |
 | `import_public_candidate` | `destructiveHint=false`, `openWorldHint` | Import/verify public models into Bambuddy library |
-| `prepare_print_plan` | `readOnlyHint` | Build immutable, backend-verified plan from `archive_id` or `library_file_id` |
+| `import_model_url` | `destructiveHint=false`, `openWorldHint` | One-step import of a pasted MakerWorld page URL or trusted Printables/Thingiverse direct file URL |
+| `prepare_print_plan` | `readOnlyHint` | Build immutable, backend-verified plan from `archive_id` or `library_file_id` with maker guardrails |
 | `create_print_request` | `destructiveHint=false` | Store a pending request bound to the plan hash |
 | `get_print_request_status` | `readOnlyHint` | Inspect request state and queued job ID |
 | `queue_print_request` | **`destructiveHint=true`** | **Only** printer-queueing tool; submits an existing request (`manual_start=true`) |
 | `get_job_status` | `readOnlyHint` | Poll queued job status |
 
 See [`docs/installable-skills.md`](docs/installable-skills.md) for host-specific skill packages and [`docs/setup.md`](docs/setup.md) for full setup details.
+
+## Maker Guardrails & Visual Bed Check
+
+Print Concierge evaluates real printer hardware state before a job can be queued:
+
+- **AMS / external spool check (`filament_not_loaded`)**: Compares the requested filament material against loaded AMS trays and external spool metadata from Bambuddy. Warns by default; set `PRINT_CONCIERGE_DENY_UNLOADED_FILAMENT=true` to hard-block.
+- **Nozzle diameter check (`nozzle_size_mismatch`)**: Flags explicit nozzle size mismatches (for example, a `0.2mm nozzle` profile on a `0.4mm` installed nozzle) without false-positiving on layer heights like `0.20mm Standard`. Set `PRINT_CONCIERGE_DENY_NOZZLE_MISMATCH=true` to hard-block.
+- **Build-volume compatibility (`build_volume_mismatch`)**: Flags models whose dimensions exceed the target printer's build volume or larger-printer plates (e.g., X1C/P1S) targeted at an A1 mini (`180×180×180 mm`). Set `PRINT_CONCIERGE_DENY_BUILD_VOLUME_MISMATCH=true` to hard-block.
+- **Open-frame thermal warning (`open_frame_high_temp_warning`)**: Flags high-temp materials (`ABS`, `ASA`, `NYLON`, `PA`, `PC`, `POLYCARBONATE`) targeted at open-frame printers (`A1`, `A1 mini`, or `P1P`).
+- **Opt-in visual bed check (`PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true`)**: Disabled by default (`false`). When enabled, `get_printer_snapshot(include_image=True)` (or `print-concierge snapshot <id> --include-image`) returns an MCP `image` content block (capped at 2 MB) alongside snapshot metadata and SHA-256 while continuing to strip all camera RTSP URLs and credentials.
 
 ## Docker Quickstart
 
@@ -155,23 +177,27 @@ For Compose with Bambuddy, copy [`docker-compose.example.yml`](docker-compose.ex
 | `PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_BACKEND` | `printables` | Public search backend (`printables`, `3dsearch`, `site-search`) |
 | `PRINT_CONCIERGE_PUBLIC_IMPORT_MAX_BYTES` | `157286400` | Max streaming download size (150 MB) |
 | `PRINT_CONCIERGE_MAX_DURATION_MINUTES` | `480` | High-duration risk threshold (8h) |
+| `PRINT_CONCIERGE_DENY_UNLOADED_FILAMENT` | `false` | Hard-deny when requested filament is not loaded in AMS / external spool |
+| `PRINT_CONCIERGE_DENY_NOZZLE_MISMATCH` | `false` | Hard-deny on explicit nozzle diameter mismatch |
+| `PRINT_CONCIERGE_DENY_BUILD_VOLUME_MISMATCH` | `false` | Hard-deny when model dimensions or plate target exceed printer build volume |
+| `PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES` | `false` | Opt-in MCP `image` content block in `get_printer_snapshot(include_image=True)` (max 2 MB) |
 
 Additional policy allowlists (`PRINT_CONCIERGE_ALLOWED_USERS`, `PRINT_CONCIERGE_ALLOWED_CHATS`, `PRINT_CONCIERGE_ALLOWED_PRINTERS`, `PRINT_CONCIERGE_ALLOW_RAW_GCODE`, `PRINT_CONCIERGE_DENY_LONG_DURATION_JOBS`, `PRINT_CONCIERGE_REQUIRE_SNAPSHOT_FOR_REMOTE`) are documented in [`.env.example`](.env.example).
 
-## What's New in v0.2
+## What's New in v0.3
 
-| Metric | v0.1 | v0.2 |
-| --- | ---: | ---: |
-| Runtime dependencies | 29 pkgs (`8.9 MB` wheels) | **0 pkgs** (Python 3.11+ stdlib) |
-| CLI / MCP cold start & RSS | ~300–500 ms · ~65–90 MB | **~110 ms · ~27 MB RSS** |
-| SQLite `list_print_requests(20)` | 6.45 ms (N+1) | **0.20 ms** (persistent WAL) |
-| Peak RAM on 150 MB `.3mf` import | ~450 MB (buffered copies) | **~4–8 MB** (streaming `SpooledTemporaryFile`) |
-| Docker image | ~180 MB (`python:3.11-slim`, root) | **75.8 MB** (`python:3.12-alpine`, non-root) |
+| Metric | v0.1 | v0.2 | v0.3 |
+| --- | ---: | ---: | ---: |
+| Runtime dependencies | 29 pkgs (`8.9 MB` wheels) | **0 pkgs** (stdlib) | **0 pkgs** (Python 3.11+ stdlib) |
+| Curated MCP tools | 12 | 12 | **14** (still 1 `destructiveHint=true`) |
+| CLI / MCP cold start & RSS | ~300–500 ms · ~65–90 MB | ~110 ms · ~27 MB RSS | **~110 ms · ~27 MB RSS** |
+| Peak RAM on 150 MB `.3mf` import | ~450 MB | ~4–8 MB | **~4–8 MB** (`SpooledTemporaryFile`) |
+| Docker image | ~180 MB (`slim`, root) | 75.8 MB (`alpine`, non-root) | **~76 MB** (`python:3.12-alpine`, non-root) |
 
-- **Zero runtime dependencies**: Rebuilt on Python 3.11+ stdlib with a pooled keep-alive HTTP client and built-in stdio JSON-RPC 2.0 MCP server with MCP Tool Annotations.
-- **Native Printables search**: Default `PrintablesGraphQLProvider` returning ratings, downloads, authors, licenses, and discovery URLs alongside concurrent local archive search and explicit `provider_errors`.
-- **Two approval modes**: Default `host_confirm` (signaled via `destructiveHint=True`) plus strict out-of-band `local_cli` approval.
-- **Stronger policy & safety checks**: Backend-verified `prepare_print_plan` (fetches fresh Bambuddy metadata, rejects local file paths/bytes), nested bare `.gcode` detection (while allowing `.gcode.3mf`), open-frame high-temp material warnings (e.g. ABS/ASA on A1/A1 mini), `get_printer_snapshot` metadata+SHA-256 tool, and bounded streaming imports via `SpooledTemporaryFile`.
+- **Model inspection & one-step URL import**: New `inspect_model` / `inspect-model` inspects Printables, MakerWorld, and Thingiverse URLs (or `(provider, model_id)`) for STL/G-code files, print duration, weight, license, non-Bambu G-code warnings, and MakerWorld download readiness; new `import_model_url` / `import-url` imports a pasted MakerWorld page URL or trusted Printables/Thingiverse direct file URL in one step.
+- **Hardware-aware maker guardrails**: Policy now checks AMS/external spool loading (`filament_not_loaded`), explicit nozzle diameter (`nozzle_size_mismatch`), build volume (`build_volume_mismatch`), and open-frame thermal warnings (`open_frame_high_temp_warning` covering A1, A1 mini, and P1P), each with optional deny toggles.
+- **Opt-in visual bed check**: `get_printer_snapshot(include_image=True)` / `snapshot --include-image` can return an MCP `image` block (capped at 2 MB) when `PRINT_CONCIERGE_ALLOW_SNAPSHOT_IMAGES=true`, while still blocking all camera RTSP URLs.
+- **CI, PyPI OIDC release & MIT License**: Added GitHub Actions CI (Python 3.11–3.13 test matrix + Alpine Docker & 14-tool MCP verification), OIDC trusted-publishing release workflow, complete PyPI packaging metadata, and MIT `LICENSE`.
 
 ## Development & Testing
 
@@ -183,9 +209,10 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 ## Documentation & Security
 
-- [`SECURITY.md`](SECURITY.md) — threat model, approval modes, and credential redaction
+- [`LICENSE`](LICENSE) — MIT License
+- [`SECURITY.md`](SECURITY.md) — threat model, approval modes, maker guardrails, and credential redaction
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — zero-dependency components and data flow
 - [`docs/setup.md`](docs/setup.md) — CLI, MCP, Docker, and policy setup
 - [`docs/installable-skills.md`](docs/installable-skills.md) — universal skill and host shims
-- [`docs/security-review.md`](docs/security-review.md) — v0.2 security review and residual risks
+- [`docs/security-review.md`](docs/security-review.md) — v0.3 security review and residual risks
 - [`ROADMAP.md`](ROADMAP.md) — completed milestones and next steps
