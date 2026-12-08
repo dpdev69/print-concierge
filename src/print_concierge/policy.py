@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 
 CAPABILITY_MODES = frozenset({"search_only", "prepare_only", "queue_enabled", "admin"})
+APPROVAL_MODES = frozenset({"host_confirm", "local_cli"})
+_OPEN_FRAME_RE = re.compile(r"\ba1(?:\s*mini)?\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -15,7 +18,7 @@ class PolicyConfig:
     )
     allow_raw_gcode: bool = False
     high_temp_materials: frozenset[str] = frozenset(
-        {"ABS", "ASA", "NYLON", "PC", "POLYCARBONATE"}
+        {"ABS", "ASA", "NYLON", "PA", "PC", "POLYCARBONATE"}
     )
     max_duration_minutes: int | None = 8 * 60
     deny_long_duration_jobs: bool = False
@@ -24,12 +27,18 @@ class PolicyConfig:
     allowed_printers: frozenset[str] | set[str] | None = None
     require_snapshot_for_remote: bool = False
     capability_mode: str = "queue_enabled"
+    approval_mode: str = "host_confirm"
 
     def __post_init__(self) -> None:
         if self.capability_mode not in CAPABILITY_MODES:
             raise ValueError(
                 "capability_mode must be one of: "
                 + ", ".join(sorted(CAPABILITY_MODES))
+            )
+        if self.approval_mode not in APPROVAL_MODES:
+            raise ValueError(
+                "approval_mode must be one of: "
+                + ", ".join(sorted(APPROVAL_MODES))
             )
 
     @classmethod
@@ -39,6 +48,10 @@ class PolicyConfig:
                 "PRINT_CONCIERGE_CAPABILITY_MODE", "queue_enabled"
             ).strip()
             or "queue_enabled",
+            approval_mode=os.environ.get(
+                "PRINT_CONCIERGE_APPROVAL_MODE", "host_confirm"
+            ).strip()
+            or "host_confirm",
             allowed_users=_csv_env("PRINT_CONCIERGE_ALLOWED_USERS"),
             allowed_chats=_csv_env("PRINT_CONCIERGE_ALLOWED_CHATS"),
             allowed_printers=_csv_env("PRINT_CONCIERGE_ALLOWED_PRINTERS"),
@@ -115,6 +128,13 @@ class PolicyEngine:
         if material in self.config.high_temp_materials:
             reasons.append(f"Material {material} requires high-temperature handling.")
             risk_flags.append("high_temp_material")
+            printer_model = self._printer_model(plan)
+            if printer_model and _OPEN_FRAME_RE.search(printer_model):
+                reasons.append(
+                    f"High-temperature material {material} on open-frame printer "
+                    f"{printer_model!r} is not recommended without an enclosure."
+                )
+                risk_flags.append("open_frame_high_temp_warning")
 
         estimated_minutes = self._duration_minutes(plan)
         max_minutes = self.config.max_duration_minutes
@@ -168,8 +188,27 @@ class PolicyEngine:
             return True
         if plan.get("gcode"):
             return True
-        source_type = str(plan.get("source_type", "")).lower()
-        return source_type in {"gcode", "raw_gcode"}
+        source_type = str(plan.get("source_type", "")).strip().lower()
+        if source_type in {"gcode", "raw_gcode"}:
+            return True
+
+        model = plan.get("model")
+        if isinstance(model, dict):
+            meta = model.get("metadata")
+            if isinstance(meta, dict):
+                file_type = str(meta.get("file_type") or "").strip().lower()
+                if file_type in {"gcode", "raw_gcode"}:
+                    return True
+                meta_source_type = str(meta.get("source_type") or "").strip().lower()
+                if meta_source_type in {"gcode", "raw_gcode"}:
+                    return True
+                meta_filename = str(meta.get("file_name") or "").strip().lower()
+                if meta_filename.endswith(".gcode") and not meta_filename.endswith(".gcode.3mf"):
+                    return True
+            model_filename = str(model.get("file_name") or "").strip().lower()
+            if model_filename.endswith(".gcode") and not model_filename.endswith(".gcode.3mf"):
+                return True
+        return False
 
     @staticmethod
     def _material_name(plan: dict[str, Any]) -> str:
@@ -184,6 +223,13 @@ class PolicyEngine:
         if material_profile:
             return str(material_profile).split("/", 1)[0].strip().upper()
         return str(plan.get("material", "")).upper()
+
+    @staticmethod
+    def _printer_model(plan: dict[str, Any]) -> str:
+        printer = plan.get("printer")
+        if isinstance(printer, dict):
+            return str(printer.get("model") or printer.get("display_name") or "")
+        return ""
 
     @staticmethod
     def _duration_minutes(plan: dict[str, Any]) -> float | None:

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from print_concierge.bambuddy.client import (
     BambuddyAmbiguousActionError,
     BambuddyClient,

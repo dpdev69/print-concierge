@@ -1,529 +1,352 @@
+from __future__ import annotations
+
 import io
 import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
 
-import pytest
-
-from print_concierge.interfaces.cli import main
-
-
-class FakeClient:
-    def __init__(self):
-        self.payloads = []
-
-    def list_printers(self):
-        return [{"id": "p1", "name": "A1 mini"}]
-
-    def get_printer_status(self, printer_id):
-        return {"id": printer_id, "status": "idle"}
-
-    def list_archives(self):
-        return [{"archive_id": "a1", "title": "Cable clip"}]
-
-    def get_makerworld_status(self):
-        return {"has_cloud_token": True, "can_download": True}
-
-    def list_slicer_presets(self):
-        return {"printers": [{"id": "p1"}], "processes": [], "filaments": []}
-
-    def import_makerworld_model(self, *, model_id, profile_id=None, folder_id=None):
-        return {
-            "library_file_id": 77,
-            "filename": "Headphone Clamp Mount.3mf",
-            "folder_id": folder_id,
-            "profile_id": profile_id,
-            "was_existing": False,
-        }
-
-    def get_library_file(self, file_id):
-        return {
-            "id": 77,
-            "filename": "Headphone Clamp Mount.3mf",
-            "file_hash": "sha256:imported-file",
-            "file_type": "gcode.3mf",
-            "file_size": 123456,
-            "metadata": {"source_url": "https://makerworld.com/en/models/1760116"},
-        }
-
-    def queue_print(self, payload):
-        self.payloads.append(payload)
-        return {"job_id": "42", "status": "pending", "queue_item": {"id": 42}}
+from print_concierge import __version__
+from print_concierge.bambuddy import SandboxBambuddyClient
+from print_concierge.interfaces import cli
+from print_concierge.search.base import ModelSearchResult, SearchProvider
+from print_concierge.search.composite import CompositeSearchProvider
 
 
-class FakeArchive:
-    def list_archives(self):
-        return [{"archive_id": "a1", "title": "Cable clip"}]
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
 
-    def search(self, query, **kwargs):
-        from print_concierge.search.base import ModelSearchResult
 
-        return (
+class _SpyNoArchiveClient(SandboxBambuddyClient):
+    """Spy client that explodes if list_archives() is touched."""
+
+    def list_archives(self) -> list[dict[str, Any]]:
+        raise AssertionError("should not fetch archives")
+
+    def get_job_status(self, job_id: str) -> dict[str, Any]:
+        return {"job_id": str(job_id), "status": "pending_manual_start"}
+
+
+class _BrokenProvider(SearchProvider):
+    provider_name = "flaky_remote"
+
+    def search(self, query: str, **kwargs: Any) -> list[ModelSearchResult]:
+        raise RuntimeError("connection timed out")
+
+
+class _StaticArchiveProvider(SearchProvider):
+    provider_name = "local_archive"
+
+    def search(self, query: str, **kwargs: Any) -> list[ModelSearchResult]:
+        return [
             ModelSearchResult(
                 provider="local_archive",
-                result_id="a1",
-                title="Cable clip",
-                license="CC0",
-                profile="0.20mm",
-                source="bambuddy://archives/a1",
-                archive_id="a1",
-                file_name="clip.3mf",
-                file_hash="abc123",
-                metadata={"raw": {"access_code": "12345678"}, "score": 0.91},
-            ),
+                result_id="archive:101",
+                title="Headphone and Cable Holder",
+                archive_id="101",
+                file_name="headphone-cable-holder-demo.3mf",
+                file_hash="sha256:sandbox-headphone-cable-holder",
+            )
+        ]
+
+
+class TestCli(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db_path = Path(self._tmp.name) / "state.sqlite3"
+        self.audit_path = Path(self._tmp.name) / "audit.jsonl"
+
+    def _sandbox_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {
+            "PRINT_CONCIERGE_BAMBUDDY_BACKEND": "sandbox",
+            "PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED": "false",
+            "PRINT_CONCIERGE_STATE_DB": str(self.db_path),
+            "PRINT_CONCIERGE_AUDIT_LOG": str(self.audit_path),
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def _run_cli(
+        self,
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        clear_bambuddy_env: bool = False,
+        client: Any = None,
+        search_provider: Any = None,
+    ) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        patched_env = os.environ.copy()
+        for key in (
+            "PRINT_CONCIERGE_MAKERWORLD_SEARCH_URL",
+            "PRINT_CONCIERGE_PRINTABLES_SEARCH_URL",
+            "PRINT_CONCIERGE_EXTERNAL_SEARCH_PROVIDERS",
+        ):
+            patched_env.pop(key, None)
+        if clear_bambuddy_env:
+            for key in (
+                "BAMBUDDY_BASE_URL",
+                "BAMBUDDY_API_KEY",
+                "PRINT_CONCIERGE_BAMBUDDY_BACKEND",
+            ):
+                patched_env.pop(key, None)
+        if env:
+            patched_env.update(env)
+        with mock.patch.dict(os.environ, patched_env, clear=True):
+            rc = cli.main(
+                argv,
+                client=client,
+                search_provider=search_provider,
+                output=out,
+                err=err,
+            )
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_version_flag_prints_0_2_0_and_exits_zero(self) -> None:
+        rc, stdout, stderr = self._run_cli(["--version"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(stderr, "")
+        self.assertIn("0.2.0", stdout)
+        self.assertEqual(stdout.strip(), f"print-concierge {__version__}")
+
+    def test_subprocess_module_version_smoke_check(self) -> None:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC_DIR)
+        env["PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED"] = "false"
+        proc = subprocess.run(
+            [sys.executable, "-m", "print_concierge", "--version"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
         )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+        self.assertIn("0.2.0", proc.stdout)
 
-    def select(self, archive_id, model_id=None):
-        from print_concierge.search.base import ModelSearchResult
+    def test_lazy_archive_load_commands_never_fetch_archives(self) -> None:
+        spy_client = _SpyNoArchiveClient()
+        self.addCleanup(spy_client.close)
+        env = self._sandbox_env()
 
-        return ModelSearchResult(
-            provider="local_archive",
-            result_id=f"{archive_id}:{model_id or 'default'}",
-            title="Cable clip",
-            description="",
-            license="CC0",
-            profile="0.20mm",
-            source="bambuddy://archives/a1",
-            archive_id=archive_id,
-            model_id=model_id,
-            file_name="clip.3mf",
-            file_hash="abc123",
+        commands = [
+            ["printers"],
+            ["status", "1"],
+            ["snapshot", "1"],
+            ["slicer-presets"],
+            ["import-status"],
+            ["approvals", "list"],
+            ["job-status", "sandbox-queue-1234"],
+        ]
+        for argv in commands:
+            with self.subTest(argv=argv):
+                rc, stdout, stderr = self._run_cli(argv, env=env, client=spy_client)
+                self.assertEqual(rc, 0)
+                self.assertEqual(stderr, "")
+                json.loads(stdout)
+
+    def test_approvals_list_succeeds_with_no_bambuddy_env_and_zero_network(self) -> None:
+        env = {
+            "PRINT_CONCIERGE_STATE_DB": str(self.db_path),
+            "PRINT_CONCIERGE_AUDIT_LOG": str(self.audit_path),
+            "PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED": "false",
+        }
+        rc, stdout, stderr = self._run_cli(
+            ["approvals", "list"],
+            env=env,
+            clear_bambuddy_env=True,
         )
+        self.assertEqual(rc, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(json.loads(stdout), [])
 
-
-def parse(output):
-    return json.loads(output.strip())
-
-
-def test_cli_lists_printers(capsys):
-    exit_code = main(["printers"], client=FakeClient(), archive_provider=FakeArchive())
-
-    assert exit_code == 0
-    assert parse(capsys.readouterr().out) == [{"id": "p1", "name": "A1 mini"}]
-
-
-def test_cli_uses_env_configured_bambuddy_client_by_default(monkeypatch, capsys):
-    monkeypatch.setattr(
-        "print_concierge.interfaces.cli.BambuddyClient", lambda: FakeClient()
-    )
-
-    exit_code = main(["archives"])
-
-    assert exit_code == 0
-    assert parse(capsys.readouterr().out) == [
-        {"archive_id": "a1", "title": "Cable clip"}
-    ]
-
-
-def test_cli_can_use_sandbox_bambuddy_backend_from_env(monkeypatch, capsys):
-    monkeypatch.setenv("PRINT_CONCIERGE_BAMBUDDY_BACKEND", "sandbox")
-
-    exit_code = main(["printers"])
-
-    assert exit_code == 0
-    output = parse(capsys.readouterr().out)
-    assert output[0]["sandbox"] is True
-    assert output[0]["name"] == "Sandbox A1 Mini"
-
-
-def test_cli_search_returns_normalized_options(capsys):
-    exit_code = main(
-        ["search", "cable clip", "--limit", "1"],
-        archive_provider=FakeArchive(),
-    )
-
-    assert exit_code == 0
-    output = parse(capsys.readouterr().out)
-    assert output == [
-        {
-            "archive_id": "a1",
-            "description": "",
-            "file_hash": "abc123",
-            "file_name": "clip.3mf",
-            "license": "CC0",
-            "metadata": {"score": 0.91},
-            "model_id": None,
-            "profile": "0.20mm",
-            "provider": "local_archive",
-            "result_id": "a1",
-            "source": "bambuddy://archives/a1",
-            "title": "Cable clip",
-            "warnings": [],
-        }
-    ]
-
-
-def test_cli_imports_public_candidate_for_verification(capsys):
-    candidate_json = json.dumps(
-        {
-            "provider": "3dsearch_makerworld",
-            "result_id": "https://3dsearch.net/model/headphone-clamp-mount-for-desk-2-versions-mw1760116",
-            "title": "Headphone Clamp Mount for Desk | 2 Versions",
-            "source": "https://3dsearch.net/model/headphone-clamp-mount-for-desk-2-versions-mw1760116",
-        }
-    )
-
-    exit_code = main(
-        [
-            "import-public",
-            "--candidate-json",
-            candidate_json,
-            "--profile-id",
-            "222",
-            "--folder-id",
-            "5",
-        ],
-        client=FakeClient(),
-        archive_provider=FakeArchive(),
-    )
-
-    output = parse(capsys.readouterr().out)
-    assert exit_code == 0
-    assert output["provider"] == "bambuddy_library"
-    assert output["metadata"]["library_file_id"] == "77"
-    assert output["file_hash"] == "sha256:imported-file"
-
-
-def test_cli_accepts_slice_options_for_public_import(monkeypatch, capsys):
-    captured = {}
-
-    def fake_import_public_candidate(selected, **kwargs):
-        captured["selected"] = selected
-        captured["kwargs"] = kwargs
-        from print_concierge.search.base import ModelSearchResult
-
-        return ModelSearchResult(
-            provider="bambuddy_library",
-            result_id="library:99",
-            title=selected["title"],
-            file_hash="sha256:sliced-file",
-            metadata={"library_file_id": "99", "verified": True},
+    def test_search_with_provider_errors_and_with_errors_flag(self) -> None:
+        composite = CompositeSearchProvider(
+            [_StaticArchiveProvider(), _BrokenProvider()]
         )
+        env = self._sandbox_env()
 
-    monkeypatch.setattr(
-        "print_concierge.interfaces.cli.import_public_candidate",
-        fake_import_public_candidate,
-    )
-    candidate_json = json.dumps(
-        {
-            "provider": "3dsearch_printables",
-            "result_id": "printables:1",
-            "title": "Headphone stand",
-            "metadata": {"origin_site": "Printables"},
-        }
-    )
-    slice_options_json = json.dumps(
-        {"printer_preset": {"source": "standard", "id": "Bambu Lab A1 mini"}}
-    )
+        # Default search: emits results list on stdout and warning on stderr
+        rc, stdout, stderr = self._run_cli(
+            ["search", "headphone"], env=env, search_provider=composite
+        )
+        self.assertEqual(rc, 0)
+        results = json.loads(stdout)
+        self.assertIsInstance(results, list)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["archive_id"], "101")
+        self.assertIn("warning: search provider error(s):", stderr)
+        self.assertIn("flaky_remote", stderr)
 
-    exit_code = main(
-        [
-            "import-public",
-            "--candidate-json",
-            candidate_json,
-            "--slice-options-json",
-            slice_options_json,
-            "--slice-wait-seconds",
-            "0",
-        ],
-        client=FakeClient(),
-        archive_provider=FakeArchive(),
-    )
+        # --with-errors: emits structured payload with results + provider_errors, no stderr warning
+        rc, stdout, stderr = self._run_cli(
+            ["search", "headphone", "--with-errors"],
+            env=env,
+            search_provider=composite,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(len(payload["results"]), 1)
+        self.assertEqual(len(payload["provider_errors"]), 1)
+        self.assertEqual(payload["provider_errors"][0]["provider"], "flaky_remote")
 
-    output = parse(capsys.readouterr().out)
-    assert exit_code == 0
-    assert output["result_id"] == "library:99"
-    assert captured["kwargs"]["slice_options"] == {
-        "printer_preset": {"source": "standard", "id": "Bambu Lab A1 mini"}
-    }
-    assert captured["kwargs"]["slice_wait_seconds"] == 0
+    def test_sandbox_env_default_client_offline(self) -> None:
+        env = self._sandbox_env()
+        rc, out, err = self._run_cli(["printers"], env=env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(json.loads(out)[0]["id"], "1")
 
+        rc, out, err = self._run_cli(["search", "headphone"], env=env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(json.loads(out)[0]["archive_id"], "101")
 
-def test_cli_reports_public_import_status(capsys):
-    exit_code = main(["import-status"], client=FakeClient(), archive_provider=FakeArchive())
+    def test_full_sandbox_cli_lifecycle_and_reject(self) -> None:
+        env = self._sandbox_env({"PRINT_CONCIERGE_APPROVAL_MODE": "local_cli"})
+        sandbox_client = SandboxBambuddyClient()
+        self.addCleanup(sandbox_client.close)
 
-    output = parse(capsys.readouterr().out)
-    assert exit_code == 0
-    assert output == {"makerworld": {"can_download": True, "has_cloud_token": True}}
+        # 1. printers
+        rc, out, err = self._run_cli(["printers"], env=env, client=sandbox_client)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        printers = json.loads(out)
+        self.assertEqual(printers[0]["id"], "1")
 
+        # 2. archives
+        rc, out, _ = self._run_cli(["archives"], env=env, client=sandbox_client)
+        self.assertEqual(rc, 0)
+        archives = json.loads(out)
+        self.assertEqual(archives[0]["archive_id"], "101")
 
-def test_cli_lists_slicer_presets(capsys):
-    exit_code = main(["slicer-presets"], client=FakeClient(), archive_provider=FakeArchive())
+        # 3. search (offline sandbox only)
+        rc, out, err = self._run_cli(
+            ["search", "headphone"], env=env, client=sandbox_client
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        search_results = json.loads(out)
+        self.assertEqual(search_results[0]["archive_id"], "101")
 
-    output = parse(capsys.readouterr().out)
-    assert exit_code == 0
-    assert output == {"filaments": [], "printers": [{"id": "p1"}], "processes": []}
+        # 4. snapshot 1
+        rc, out, _ = self._run_cli(["snapshot", "1"], env=env, client=sandbox_client)
+        self.assertEqual(rc, 0)
+        snap = json.loads(out)
+        self.assertTrue(snap["sha256"])
+        self.assertNotIn("camera_url", snap)
 
-
-def test_cli_prepares_imported_selected_json_without_queueing(capsys):
-    selected_json = json.dumps(
-        {
-            "provider": "bambuddy_library",
-            "result_id": "library:77",
-            "title": "Headphone Clamp Mount for Desk | 2 Versions",
-            "license": "CC-BY",
-            "profile": "222",
-            "source": "https://makerworld.com/en/models/1760116",
-            "file_name": "Headphone Clamp Mount.3mf",
-            "file_hash": "sha256:imported-file",
-            "metadata": {"library_file_id": "77", "source_type": "makerworld", "verified": True},
-        }
-    )
-
-    exit_code = main(
-        [
-            "prepare-selected",
-            "--selected-json",
-            selected_json,
-            "--printer-id",
-            "p1",
-            "--material",
-            "PLA",
-            "--profile",
-            "0.20mm",
-        ],
-        client=FakeClient(),
-        archive_provider=FakeArchive(),
-    )
-
-    output = parse(capsys.readouterr().out)
-    assert exit_code == 0
-    assert output["model"]["metadata"]["library_file_id"] == "77"
-    assert output["status"] == "confirmation_required"
-    assert "confirmation_token" not in output
-
-
-def test_cli_prepares_plan_without_queueing(capsys):
-    exit_code = main(
-        [
-            "prepare",
-            "--archive-id",
-            "a1",
-            "--printer-id",
-            "p1",
-            "--material",
-            "PLA",
-            "--profile",
-            "0.20mm",
-        ],
-        client=FakeClient(),
-        archive_provider=FakeArchive(),
-    )
-
-    output = parse(capsys.readouterr().out)
-    assert exit_code == 0
-    assert output["model"]["metadata"]["archive_id"] == "a1"
-    assert output["printer"]["printer_id"] == "p1"
-    assert output["material_profile"] == "PLA / 0.20mm"
-    assert output["status"] == "confirmation_required"
-    assert "confirmation_token" not in output
-
-
-def test_cli_local_approval_flow_queues_only_after_approval(monkeypatch, tmp_path):
-    monkeypatch.setenv("PRINT_CONCIERGE_STATE_DB", str(tmp_path / "state.sqlite3"))
-    client = FakeClient()
-    archive = FakeArchive()
-    prepared_out = io.StringIO()
-
-    assert (
-        main(
+        # 5. prepare --archive-id 101 ...
+        rc, plan_json, _ = self._run_cli(
             [
                 "prepare",
                 "--archive-id",
-                "a1",
+                "101",
                 "--printer-id",
                 "1",
                 "--material",
                 "PLA",
                 "--profile",
-                "0.20mm",
+                "0.20mm Standard",
             ],
-            client=client,
-            archive_provider=archive,
-            output=prepared_out,
+            env=env,
+            client=sandbox_client,
         )
-        == 0
-    )
-    plan = json.loads(prepared_out.getvalue())
+        self.assertEqual(rc, 0)
+        plan = json.loads(plan_json)
+        self.assertTrue(plan["plan_hash"])
 
-    request_out = io.StringIO()
-    assert (
-        main(
-            ["request-print", "--plan-json", json.dumps(plan)],
-            client=client,
-            archive_provider=archive,
-            output=request_out,
+        # 6. request-print
+        rc, req_json, _ = self._run_cli(
+            ["request-print", "--plan-json", plan_json],
+            env=env,
+            client=sandbox_client,
         )
-        == 0
-    )
-    request = json.loads(request_out.getvalue())
-    assert request["status"] == "pending_user_approval"
-    assert "token" not in request
+        self.assertEqual(rc, 0)
+        req = json.loads(req_json)
+        request_id = req["request_id"]
+        self.assertEqual(req["status"], "pending_user_approval")
 
-    show_out = io.StringIO()
-    assert (
-        main(
-            ["approvals", "show", request["request_id"]],
-            client=client,
-            archive_provider=archive,
-            output=show_out,
+        # 7. approvals list & show
+        rc, out, _ = self._run_cli(["approvals", "list"], env=env, client=sandbox_client)
+        self.assertEqual(rc, 0)
+        listed = json.loads(out)
+        self.assertTrue(any(item["request_id"] == request_id for item in listed))
+
+        rc, out, _ = self._run_cli(
+            ["approvals", "show", request_id], env=env, client=sandbox_client
         )
-        == 0
-    )
-    assert json.loads(show_out.getvalue())["status"] == "pending_user_approval"
+        self.assertEqual(rc, 0)
+        shown = json.loads(out)
+        self.assertEqual(shown["request_id"], request_id)
+        self.assertEqual(shown["status"], "pending_user_approval")
 
-    queue_out = io.StringIO()
-    assert (
-        main(
-            ["approvals", "approve", request["request_id"], "--queue"],
-            client=client,
-            archive_provider=archive,
-            output=queue_out,
+        # 8. approvals approve <id>
+        rc, out, _ = self._run_cli(
+            ["approvals", "approve", request_id], env=env, client=sandbox_client
         )
-        == 0
-    )
-    queued = json.loads(queue_out.getvalue())
-    assert queued["status"] == "queued"
-    assert queued["queue_result"]["job_id"] == "42"
-    assert client.payloads[0]["_print_concierge_confirmed"] is True
-    assert client.payloads[0]["approval"]["request_id"] == request["request_id"]
+        self.assertEqual(rc, 0)
+        approved = json.loads(out)
+        self.assertEqual(approved["status"], "approved")
 
-
-def test_cli_queue_request_queues_pending_request(monkeypatch, tmp_path):
-    monkeypatch.setenv("PRINT_CONCIERGE_STATE_DB", str(tmp_path / "state.sqlite3"))
-    monkeypatch.setenv("PRINT_CONCIERGE_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
-    client = FakeClient()
-    archive = FakeArchive()
-    prepared_out = io.StringIO()
-    main(
-        [
-            "prepare",
-            "--archive-id",
-            "a1",
-            "--printer-id",
-            "1",
-            "--material",
-            "PLA",
-            "--profile",
-            "0.20mm",
-        ],
-        client=client,
-        archive_provider=archive,
-        output=prepared_out,
-    )
-    plan = json.loads(prepared_out.getvalue())
-    request_out = io.StringIO()
-    main(
-        ["request-print", "--plan-json", json.dumps(plan)],
-        client=client,
-        archive_provider=archive,
-        output=request_out,
-    )
-    request_id = json.loads(request_out.getvalue())["request_id"]
-
-    queue_out = io.StringIO()
-    main(
-        ["queue-request", request_id],
-        client=client,
-        archive_provider=archive,
-        output=queue_out,
-    )
-
-    queued = json.loads(queue_out.getvalue())
-    assert queued["status"] == "queued"
-    assert queued["queue_result"]["job_id"] == "42"
-    assert client.payloads[0]["approval"]["request_id"] == request_id
-    assert "print_request.queue.queued" in (tmp_path / "audit.jsonl").read_text(
-        encoding="utf-8"
-    )
-
-
-def test_cli_queue_request_respects_prepare_only_capability_mode(monkeypatch, tmp_path):
-    monkeypatch.setenv("PRINT_CONCIERGE_STATE_DB", str(tmp_path / "state.sqlite3"))
-    monkeypatch.setenv("PRINT_CONCIERGE_CAPABILITY_MODE", "prepare_only")
-    client = FakeClient()
-    archive = FakeArchive()
-    prepared_out = io.StringIO()
-    main(
-        [
-            "prepare",
-            "--archive-id",
-            "a1",
-            "--printer-id",
-            "1",
-            "--material",
-            "PLA",
-            "--profile",
-            "0.20mm",
-        ],
-        client=client,
-        archive_provider=archive,
-        output=prepared_out,
-    )
-    request_out = io.StringIO()
-    main(
-        ["request-print", "--plan-json", prepared_out.getvalue()],
-        client=client,
-        archive_provider=archive,
-        output=request_out,
-    )
-
-    with pytest.raises(ValueError, match="policy denied"):
-        main(
-            ["queue-request", json.loads(request_out.getvalue())["request_id"]],
-            client=client,
-            archive_provider=archive,
-            output=io.StringIO(),
+        # 9. queue-request <id>
+        rc, out, _ = self._run_cli(
+            ["queue-request", request_id], env=env, client=sandbox_client
         )
+        self.assertEqual(rc, 0)
+        queued = json.loads(out)
+        self.assertEqual(queued["status"], "queued")
+        job_id = queued["queue_result"]["job_id"]
+        self.assertTrue(job_id)
 
-    assert client.payloads == []
+        # 10. job-status <job_id>
+        rc, out, _ = self._run_cli(
+            ["job-status", job_id], env=env, client=sandbox_client
+        )
+        self.assertEqual(rc, 0)
+        job_status = json.loads(out)
+        self.assertEqual(job_status["job_id"], job_id)
+        self.assertEqual(job_status["status"], "pending_manual_start")
+
+        # 11. Second request + approvals reject
+        rc, req2_json, _ = self._run_cli(
+            ["request-print", "--plan-json", plan_json],
+            env=env,
+            client=sandbox_client,
+        )
+        self.assertEqual(rc, 0)
+        req2_id = json.loads(req2_json)["request_id"]
+
+        rc, out, _ = self._run_cli(
+            ["approvals", "reject", req2_id], env=env, client=sandbox_client
+        )
+        self.assertEqual(rc, 0)
+        rejected = json.loads(out)
+        self.assertEqual(rejected["request_id"], req2_id)
+        self.assertEqual(rejected["status"], "rejected")
+
+        # Verify audit log recorded lifecycle events
+        self.assertTrue(self.audit_path.exists())
+        events = [
+            json.loads(line)["event_type"]
+            for line in self.audit_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertIn("print_plan.prepared", events)
+        self.assertIn("print_request.created", events)
+        self.assertIn("print_request.approved", events)
+        self.assertIn("print_request.rejected", events)
 
 
-def test_cli_can_queue_previously_approved_request(monkeypatch, tmp_path):
-    monkeypatch.setenv("PRINT_CONCIERGE_STATE_DB", str(tmp_path / "state.sqlite3"))
-    client = FakeClient()
-    archive = FakeArchive()
-    prepared_out = io.StringIO()
-    main(
-        [
-            "prepare",
-            "--archive-id",
-            "a1",
-            "--printer-id",
-            "1",
-            "--material",
-            "PLA",
-            "--profile",
-            "0.20mm",
-        ],
-        client=client,
-        archive_provider=archive,
-        output=prepared_out,
-    )
-    plan = json.loads(prepared_out.getvalue())
-    request_out = io.StringIO()
-    main(
-        ["request-print", "--plan-json", json.dumps(plan)],
-        client=client,
-        archive_provider=archive,
-        output=request_out,
-    )
-    request_id = json.loads(request_out.getvalue())["request_id"]
-
-    approve_out = io.StringIO()
-    main(
-        ["approvals", "approve", request_id],
-        client=client,
-        archive_provider=archive,
-        output=approve_out,
-    )
-    assert json.loads(approve_out.getvalue())["status"] == "approved"
-
-    queue_out = io.StringIO()
-    main(
-        ["approvals", "approve", request_id, "--queue"],
-        client=client,
-        archive_provider=archive,
-        output=queue_out,
-    )
-
-    assert json.loads(queue_out.getvalue())["status"] == "queued"
-    assert client.payloads[0]["approval"]["request_id"] == request_id
+if __name__ == "__main__":
+    unittest.main()

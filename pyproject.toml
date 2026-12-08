@@ -1,19 +1,14 @@
 [project]
 name = "print-concierge"
-version = "0.1.0"
-description = "A safety-first Bambuddy companion for agent-assisted 3D printing."
+version = "0.2.0"
+description = "Zero-dependency local CLI & MCP safety gateway for Bambuddy 3D printing workflows."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-    "httpx>=0.28.0",
-]
+dependencies = []
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-]
-mcp = [
-    "mcp>=1.0",
 ]
 
 [project.scripts]

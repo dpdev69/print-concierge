@@ -4,21 +4,48 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import is_dataclass
-from typing import Any, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
+from print_concierge import __version__
 from print_concierge.audit import AuditLogger
-from print_concierge.bambuddy import BambuddyClient, BambuddyError, SandboxBambuddyClient
-from print_concierge.planner import PrintPlan, prepare_print_plan
+from print_concierge.bambuddy import (
+    BambuddyClient,
+    BambuddyError,
+    SandboxBambuddyClient,
+)
+from print_concierge.models import to_jsonable
+from print_concierge.planner import prepare_print_plan, prepare_print_plan_from_bambuddy
+from print_concierge.policy import PolicyConfig, PolicyEngine
 from print_concierge.public_imports import import_public_candidate
-from print_concierge.runtime import RuntimeApprovalService, RuntimeQueueGateway, RuntimeState
-from print_concierge.search.base import ModelSearchResult
+from print_concierge.runtime import (
+    RuntimeApprovalService,
+    RuntimeQueueGateway,
+    RuntimeState,
+)
+from print_concierge.search.base import ModelSearchResult, SearchProvider
 from print_concierge.search.composite import CompositeSearchProvider
 from print_concierge.search.external import (
     configured_external_providers,
     default_public_search_provider,
 )
 from print_concierge.search.local_archive import LocalArchiveSearchProvider
+
+_UNSET = object()
+
+
+class _ClientArchiveSearchProvider(SearchProvider):
+    provider_name = "local_archive"
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def search(self, query: str, **kwargs: Any) -> Sequence[ModelSearchResult]:
+        if self._client is None or not hasattr(self._client, "list_archives"):
+            return ()
+        return LocalArchiveSearchProvider(self._client.list_archives()).search(
+            query, **kwargs
+        )
 
 
 def main(
@@ -29,133 +56,308 @@ def main(
     search_provider: Any = None,
     approval_service: Any = None,
     output: Any = None,
+    err: Any = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    out = output or sys.stdout
-    client = client if client is not None else _default_client()
-    archive_provider = archive_provider or _default_archive_provider(client)
-    search_provider = search_provider or _default_search_provider(archive_provider)
-    approval_service = approval_service or RuntimeApprovalService(
-        RuntimeState(), audit_logger=AuditLogger.from_env()
-    )
+    out = output if output is not None else sys.stdout
+    err_stream = err if err is not None else sys.stderr
 
-    if args.command == "search":
-        _emit(out, search_provider.search(args.query, limit=args.limit))
-    elif args.command == "printers":
-        _emit(out, client.list_printers() if client else [])
-    elif args.command == "status":
-        _emit(
-            out,
-            client.get_printer_status(args.printer_id)
-            if client
-            else {"id": args.printer_id, "status": "unknown"},
-        )
-    elif args.command == "slicer-presets":
-        _emit(
-            out,
-            client.list_slicer_presets()
-            if client and hasattr(client, "list_slicer_presets")
-            else {"printers": [], "processes": [], "filaments": []},
-        )
-    elif args.command == "archives":
-        _emit(
-            out,
-            archive_provider.list_archives()
-            if hasattr(archive_provider, "list_archives")
-            else [],
-        )
-    elif args.command == "prepare":
-        selected = archive_provider.select(args.archive_id, args.model_id)
-        plan = prepare_print_plan(
-            selected=selected,
-            printer={
-                "id": args.printer_id,
-                "name": args.printer_id,
-                "model": "unknown",
-                "fresh": True,
-                "provenance": "cli-demo",
-            },
-            material={"type": args.material, "fresh": True, "provenance": "cli-demo"},
-            profile={"name": args.profile, "fresh": True, "provenance": "cli-demo"},
-            user_id=args.user_id,
-            session_id=args.session_id,
-        )
-        _emit(out, plan)
-    elif args.command == "prepare-selected":
-        selected = json.loads(args.selected_json)
-        plan = prepare_print_plan(
-            selected=selected,
-            printer={
-                "id": args.printer_id,
-                "name": args.printer_id,
-                "model": "unknown",
-                "fresh": True,
-                "provenance": "cli-demo",
-            },
-            material={"type": args.material, "fresh": True, "provenance": "cli-demo"},
-            profile={"name": args.profile, "fresh": True, "provenance": "cli-demo"},
-            user_id=args.user_id,
-            session_id=args.session_id,
-        )
-        _emit(out, plan)
-    elif args.command == "import-public":
-        selected = json.loads(args.candidate_json)
-        slice_options = (
-            json.loads(args.slice_options_json) if args.slice_options_json else None
-        )
-        _emit(
-            out,
-            import_public_candidate(
-                selected,
-                client=client,
-                profile_id=args.profile_id,
-                folder_id=args.folder_id,
-                slice_options=slice_options,
-                slice_wait_seconds=args.slice_wait_seconds,
-            ),
-        )
-    elif args.command == "import-status":
-        if client and hasattr(client, "get_makerworld_status"):
-            _emit(out, {"makerworld": client.get_makerworld_status()})
+    if getattr(args, "version", False):
+        out.write(f"print-concierge {__version__}\n")
+        return 0
+    if not args.command:
+        parser.error("the following arguments are required: command")
+
+    created_client: Any = _UNSET
+    created_state: RuntimeState | None = None
+    created_search_provider: Any = None
+    cached_audit_logger: Any = _UNSET
+    resolved_approval_service: Any = approval_service
+
+    def get_client() -> Any:
+        nonlocal created_client
+        if client is not None:
+            return client
+        if created_client is _UNSET:
+            created_client = _default_client()
+        return created_client
+
+    def get_audit_logger() -> AuditLogger | None:
+        nonlocal cached_audit_logger
+        if cached_audit_logger is _UNSET:
+            cached_audit_logger = AuditLogger.from_env()
+        return cached_audit_logger
+
+    def get_state() -> RuntimeState:
+        nonlocal created_state
+        if created_state is None:
+            created_state = RuntimeState()
+        return created_state
+
+    def get_approval_service() -> Any:
+        nonlocal resolved_approval_service
+        if resolved_approval_service is None:
+            resolved_approval_service = RuntimeApprovalService(
+                get_state(),
+                audit_logger=get_audit_logger(),
+            )
+        return resolved_approval_service
+
+    def get_search_provider() -> Any:
+        nonlocal created_search_provider
+        if search_provider is not None:
+            return search_provider
+        if created_search_provider is None:
+            local_provider: Any = (
+                archive_provider
+                if archive_provider is not None
+                else _ClientArchiveSearchProvider(get_client())
+            )
+            created_search_provider = _default_search_provider(local_provider)
+        return created_search_provider
+
+    try:
+        if args.command == "search":
+            active_search = get_search_provider()
+            results, provider_errors = _run_search(
+                active_search, args.query, limit=args.limit
+            )
+            if args.with_errors:
+                _emit(
+                    out,
+                    {"results": results, "provider_errors": provider_errors},
+                )
+            else:
+                _emit(out, results)
+                if provider_errors:
+                    summary = "; ".join(
+                        f"{item.get('provider', 'unknown')}: {item.get('error', 'error')}"
+                        for item in provider_errors
+                    )
+                    err_stream.write(f"warning: search provider error(s): {summary}\n")
+        elif args.command == "printers":
+            active_client = get_client()
+            _emit(out, active_client.list_printers() if active_client else [])
+        elif args.command == "status":
+            active_client = get_client()
+            _emit(
+                out,
+                active_client.get_printer_status(args.printer_id)
+                if active_client
+                else {"id": args.printer_id, "status": "unknown"},
+            )
+        elif args.command == "snapshot":
+            active_client = get_client()
+            if active_client and hasattr(active_client, "get_snapshot"):
+                snap = dict(active_client.get_snapshot(args.printer_id))
+                _emit(out, _strip_camera_urls(snap))
+            else:
+                _emit(out, {"printer_id": args.printer_id, "status": "unavailable"})
+        elif args.command == "slicer-presets":
+            active_client = get_client()
+            _emit(
+                out,
+                active_client.list_slicer_presets()
+                if active_client and hasattr(active_client, "list_slicer_presets")
+                else {"printers": [], "processes": [], "filaments": []},
+            )
+        elif args.command == "archives":
+            if archive_provider is not None:
+                _emit(
+                    out,
+                    archive_provider.list_archives()
+                    if hasattr(archive_provider, "list_archives")
+                    else [],
+                )
+            else:
+                active_client = get_client()
+                _emit(
+                    out,
+                    active_client.list_archives()
+                    if active_client and hasattr(active_client, "list_archives")
+                    else [],
+                )
+        elif args.command == "prepare":
+            if client is not None:
+                plan = prepare_print_plan_from_bambuddy(
+                    client=client,
+                    printer_id=args.printer_id,
+                    material=args.material,
+                    profile=args.profile,
+                    user_id=args.user_id,
+                    session_id=args.session_id,
+                    archive_id=args.archive_id,
+                    library_file_id=args.library_file_id,
+                    audit_logger=get_audit_logger(),
+                )
+            elif archive_provider is not None and args.archive_id is not None:
+                selected = archive_provider.select(args.archive_id, args.model_id)
+                plan = prepare_print_plan(
+                    selected=selected,
+                    printer={
+                        "id": args.printer_id,
+                        "name": args.printer_id,
+                        "model": "unknown",
+                        "fresh": True,
+                        "provenance": "cli-demo",
+                    },
+                    material={
+                        "type": args.material,
+                        "fresh": True,
+                        "provenance": "cli-demo",
+                    },
+                    profile={
+                        "name": args.profile,
+                        "fresh": True,
+                        "provenance": "cli-demo",
+                    },
+                    user_id=args.user_id,
+                    session_id=args.session_id,
+                )
+            else:
+                active_client = get_client()
+                if active_client is None:
+                    raise SystemExit("prepare requires a Bambuddy client")
+                plan = prepare_print_plan_from_bambuddy(
+                    client=active_client,
+                    printer_id=args.printer_id,
+                    material=args.material,
+                    profile=args.profile,
+                    user_id=args.user_id,
+                    session_id=args.session_id,
+                    archive_id=args.archive_id,
+                    library_file_id=args.library_file_id,
+                    audit_logger=get_audit_logger(),
+                )
+            _emit(out, plan)
+        elif args.command == "prepare-selected":
+            selected = json.loads(args.selected_json)
+            plan = prepare_print_plan(
+                selected=selected,
+                printer={
+                    "id": args.printer_id,
+                    "name": args.printer_id,
+                    "model": "unknown",
+                    "fresh": True,
+                    "provenance": "cli-demo",
+                },
+                material={
+                    "type": args.material,
+                    "fresh": True,
+                    "provenance": "cli-demo",
+                },
+                profile={
+                    "name": args.profile,
+                    "fresh": True,
+                    "provenance": "cli-demo",
+                },
+                user_id=args.user_id,
+                session_id=args.session_id,
+            )
+            _emit(out, plan)
+        elif args.command == "import-public":
+            active_client = get_client()
+            selected = json.loads(args.candidate_json)
+            slice_options = (
+                json.loads(args.slice_options_json)
+                if args.slice_options_json
+                else None
+            )
+            _emit(
+                out,
+                import_public_candidate(
+                    selected,
+                    client=active_client,
+                    profile_id=args.profile_id,
+                    folder_id=args.folder_id,
+                    slice_options=slice_options,
+                    slice_wait_seconds=args.slice_wait_seconds,
+                    audit_logger=get_audit_logger(),
+                ),
+            )
+        elif args.command == "import-status":
+            active_client = get_client()
+            if active_client and hasattr(active_client, "get_makerworld_status"):
+                _emit(out, {"makerworld": active_client.get_makerworld_status()})
+            else:
+                _emit(
+                    out,
+                    {"makerworld": {"status": "unavailable", "can_download": False}},
+                )
+        elif args.command == "request-print":
+            plan = json.loads(args.plan_json)
+            _emit(out, get_approval_service().create_print_request(plan))
+        elif args.command == "queue-request":
+            _handle_queue_request(
+                args.request_id,
+                out,
+                approval_service=get_approval_service(),
+                client=get_client(),
+                state_factory=get_state,
+                audit_logger=get_audit_logger(),
+            )
+        elif args.command == "job-status":
+            active_client = get_client()
+            if active_client and hasattr(active_client, "get_job_status"):
+                _emit(out, active_client.get_job_status(args.job_id))
+            else:
+                _emit(out, {"job_id": args.job_id, "status": "unknown"})
+        elif args.command == "approvals":
+            _handle_approvals(
+                args,
+                out,
+                approval_service=get_approval_service(),
+                get_client=get_client,
+                state_factory=get_state,
+                audit_logger=get_audit_logger(),
+            )
         else:
-            _emit(out, {"makerworld": {"status": "unavailable", "can_download": False}})
-    elif args.command == "request-print":
-        plan = json.loads(args.plan_json)
-        _emit(out, approval_service.create_print_request(plan))
-    elif args.command == "queue-request":
-        _handle_queue_request(
-            args.request_id,
-            out,
-            approval_service=approval_service,
-            client=client,
-        )
-    elif args.command == "approvals":
-        _handle_approvals(args, out, approval_service=approval_service, client=client)
-    else:
-        parser.error("unknown command")
-    return 0
+            parser.error("unknown command")
+        return 0
+    finally:
+        _close_quietly(created_search_provider)
+        if created_client is not _UNSET:
+            _close_quietly(created_client)
+        _close_quietly(created_state)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="print-concierge")
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Show print-concierge version and exit.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=False)
+
     search = subparsers.add_parser("search")
     search.add_argument("query")
     search.add_argument("--limit", type=int, default=5)
+    search.add_argument("--with-errors", action="store_true")
+
     subparsers.add_parser("printers")
+
     status = subparsers.add_parser("status")
     status.add_argument("printer_id")
+
+    snapshot = subparsers.add_parser("snapshot")
+    snapshot.add_argument("printer_id")
+
     subparsers.add_parser("slicer-presets")
     subparsers.add_parser("archives")
+
     prepare = subparsers.add_parser("prepare")
-    prepare.add_argument("--archive-id", required=True)
+    prepare_source = prepare.add_mutually_exclusive_group(required=True)
+    prepare_source.add_argument("--archive-id")
+    prepare_source.add_argument("--library-file-id")
     prepare.add_argument("--model-id")
     prepare.add_argument("--printer-id", required=True)
     prepare.add_argument("--material", required=True)
     prepare.add_argument("--profile", required=True)
     prepare.add_argument("--user-id", default="cli-user")
     prepare.add_argument("--session-id", default="cli-session")
+
     prepare_selected = subparsers.add_parser("prepare-selected")
     prepare_selected.add_argument("--selected-json", required=True)
     prepare_selected.add_argument("--printer-id", required=True)
@@ -163,19 +365,29 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_selected.add_argument("--profile", required=True)
     prepare_selected.add_argument("--user-id", default="cli-user")
     prepare_selected.add_argument("--session-id", default="cli-session")
+
     import_public = subparsers.add_parser("import-public")
     import_public.add_argument("--candidate-json", required=True)
     import_public.add_argument("--profile-id", type=int)
     import_public.add_argument("--folder-id", type=int)
     import_public.add_argument("--slice-options-json")
     import_public.add_argument("--slice-wait-seconds", type=float)
+
     subparsers.add_parser("import-status")
+
     request_print = subparsers.add_parser("request-print")
     request_print.add_argument("--plan-json", required=True)
+
     queue_request = subparsers.add_parser("queue-request")
     queue_request.add_argument("request_id")
+
+    job_status = subparsers.add_parser("job-status")
+    job_status.add_argument("job_id")
+
     approvals = subparsers.add_parser("approvals")
-    approval_subparsers = approvals.add_subparsers(dest="approval_command", required=True)
+    approval_subparsers = approvals.add_subparsers(
+        dest="approval_command", required=True
+    )
     approvals_list = approval_subparsers.add_parser("list")
     approvals_list.add_argument("--status")
     approvals_list.add_argument("--limit", type=int, default=20)
@@ -186,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     approvals_approve.add_argument("--queue", action="store_true")
     approvals_reject = approval_subparsers.add_parser("reject")
     approvals_reject.add_argument("request_id")
+
     return parser
 
 
@@ -194,12 +407,16 @@ def _handle_approvals(
     output: Any,
     *,
     approval_service: Any,
-    client: Any,
+    get_client: Any,
+    state_factory: Any,
+    audit_logger: AuditLogger | None,
 ) -> None:
     if args.approval_command == "list":
         _emit(
             output,
-            approval_service.list_print_requests(status=args.status, limit=args.limit),
+            approval_service.list_print_requests(
+                status=args.status, limit=args.limit
+            ),
         )
     elif args.approval_command == "show":
         _emit(output, approval_service.get_print_request_status(args.request_id))
@@ -208,7 +425,8 @@ def _handle_approvals(
             approved = approval_service.approve_print_request(args.request_id)
             _emit(output, approved)
             return
-        if client is None:
+        active_client = get_client()
+        if active_client is None:
             raise SystemExit("approvals approve --queue requires a Bambuddy client")
         request = approval_service.get_print_request_status(args.request_id)
         if request["status"] == "pending_user_approval":
@@ -217,7 +435,9 @@ def _handle_approvals(
             args.request_id,
             output,
             approval_service=approval_service,
-            client=client,
+            client=active_client,
+            state_factory=state_factory,
+            audit_logger=audit_logger,
         )
     elif args.approval_command == "reject":
         _emit(output, approval_service.reject_print_request(args.request_id))
@@ -231,14 +451,19 @@ def _handle_queue_request(
     *,
     approval_service: Any,
     client: Any,
+    state_factory: Any,
+    audit_logger: AuditLogger | None,
 ) -> None:
     if client is None:
         raise SystemExit("queue-request requires a Bambuddy client")
-    state = getattr(approval_service, "state", RuntimeState())
+    state = getattr(approval_service, "state", None)
+    if state is None:
+        state = state_factory()
     queued = RuntimeQueueGateway(
         state,
         client,
-        audit_logger=AuditLogger.from_env(),
+        policy_engine=PolicyEngine(PolicyConfig.from_env()),
+        audit_logger=audit_logger,
     ).queue_print_request(request_id)
     _emit(
         output,
@@ -246,8 +471,40 @@ def _handle_queue_request(
     )
 
 
+def _run_search(
+    provider: Any, query: str, *, limit: int | None
+) -> tuple[list[Any], list[dict[str, str]]]:
+    if hasattr(provider, "search_with_report"):
+        if limit is None:
+            report = provider.search_with_report(query)
+        else:
+            try:
+                report = provider.search_with_report(query, limit=limit)
+            except TypeError as exc:
+                if "unexpected keyword argument" not in str(exc):
+                    raise
+                report = provider.search_with_report(query)
+        results = list(report.results)
+        if limit is not None:
+            results = results[:limit]
+        provider_errors = [dict(item) for item in report.provider_errors]
+        return results, provider_errors
+
+    if limit is None:
+        results = list(provider.search(query))
+    else:
+        try:
+            results = list(provider.search(query, limit=limit))
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+            results = list(provider.search(query))
+        results = results[:limit]
+    return results, []
+
+
 def _default_client() -> Any:
-    if os.environ.get("PRINT_CONCIERGE_BAMBUDDY_BACKEND", "").lower() == "sandbox":
+    if os.environ.get("PRINT_CONCIERGE_BAMBUDDY_BACKEND", "").strip().lower() == "sandbox":
         return SandboxBambuddyClient()
     try:
         return BambuddyClient()
@@ -255,15 +512,9 @@ def _default_client() -> Any:
         return None
 
 
-def _default_archive_provider(client: Any) -> LocalArchiveSearchProvider:
-    if client is None or not hasattr(client, "list_archives"):
-        return LocalArchiveSearchProvider()
-    return LocalArchiveSearchProvider(client.list_archives())
-
-
 def _default_search_provider(archive_provider: Any) -> CompositeSearchProvider:
-    providers = []
-    if hasattr(archive_provider, "search"):
+    providers: list[Any] = []
+    if archive_provider is not None and hasattr(archive_provider, "search"):
         providers.append(archive_provider)
     providers.extend(configured_external_providers())
     public_provider = default_public_search_provider()
@@ -272,28 +523,32 @@ def _default_search_provider(archive_provider: Any) -> CompositeSearchProvider:
     return CompositeSearchProvider(providers)
 
 
-def _emit(output: Any, payload: Any) -> None:
-    output.write(json.dumps(_jsonable(payload), sort_keys=True) + "\n")
-
-
-def _jsonable(value: Any) -> Any:
-    if isinstance(value, PrintPlan):
-        payload = value.to_dict()
-        payload["plan_hash"] = value.plan_hash
-        session_id = payload.get("slicer_settings", {}).get("session_id")
-        if session_id is not None:
-            payload["session_id"] = session_id
-        return payload
-    if isinstance(value, ModelSearchResult):
-        return value.to_public_dict()
-    if hasattr(value, "to_dict"):
-        return value.to_dict()
-    if is_dataclass(value):
-        return value.__dict__
-    if isinstance(value, tuple):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, list):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _jsonable(item) for key, item in value.items()}
+def _strip_camera_urls(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).lower().replace("-", "_")
+            if "camera_url" in normalized or normalized == "cameraurl":
+                continue
+            cleaned[str(key)] = _strip_camera_urls(item)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_strip_camera_urls(item) for item in value]
     return value
+
+
+def _emit(output: Any, payload: Any) -> None:
+    output.write(
+        json.dumps(to_jsonable(payload), ensure_ascii=False, sort_keys=True) + "\n"
+    )
+
+
+def _close_quietly(resource: Any) -> None:
+    if resource is None:
+        return
+    closer = getattr(resource, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            pass

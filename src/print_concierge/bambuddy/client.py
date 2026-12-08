@@ -1,11 +1,23 @@
 from __future__ import annotations
 
+import copy
+import hashlib
+import io
+import json
 import os
-from collections.abc import Mapping
-from typing import Any
+import threading
+import time
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from typing import Any, BinaryIO
 from urllib.parse import quote
 
-import httpx
+from print_concierge.http import (
+    HttpError,
+    HttpResponse,
+    HttpTimeoutError,
+    PooledHttpClient,
+)
 
 
 class BambuddyError(Exception):
@@ -30,6 +42,8 @@ class BambuddyClient:
         "accesscode",
         "api_key",
         "apikey",
+        "camera_url",
+        "cameraurl",
         "password",
         "secret",
         "serial_number",
@@ -52,8 +66,10 @@ class BambuddyClient:
         *,
         base_url: str | None = None,
         api_key: str | None = None,
-        http_client: httpx.Client | None = None,
+        http_client: PooledHttpClient | None = None,
         timeout: float = 10.0,
+        upload_timeout: float = 60.0,
+        cache_ttl_seconds: float = 0.0,
     ) -> None:
         self.base_url = (base_url or os.environ.get("BAMBUDDY_BASE_URL") or "").rstrip(
             "/"
@@ -63,13 +79,36 @@ class BambuddyClient:
             raise BambuddyError("Bambuddy base URL is required.")
         if not self._api_key:
             raise BambuddyError("Bambuddy API key is required.")
-        self._client = http_client or httpx.Client(timeout=timeout)
+        self._timeout = float(timeout)
+        self._upload_timeout = float(upload_timeout)
+        self._owns_client = http_client is None
+        self._client = (
+            http_client
+            if http_client is not None
+            else PooledHttpClient(timeout=self._timeout)
+        )
+        self._cache_ttl = max(0.0, float(cache_ttl_seconds))
+        self._cache_lock = threading.Lock()
+        self._cache: dict[str, tuple[float, Any]] = {}
 
     def __repr__(self) -> str:
         return f"BambuddyClient(base_url={self.base_url!r}, api_key=<redacted>)"
 
+    def __enter__(self) -> "BambuddyClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._invalidate_cache()
+        if self._owns_client and hasattr(self._client, "close"):
+            self._client.close()
+
     def list_printers(self) -> Any:
-        return self._request("GET", "/api/v1/printers/")
+        return self._cached(
+            "printers", lambda: self._request("GET", "/api/v1/printers/")
+        )
 
     def get_printer(self, printer_id: str) -> Any:
         return self._request("GET", f"/api/v1/printers/{self._path_id(printer_id)}")
@@ -80,7 +119,9 @@ class BambuddyClient:
         )
 
     def list_archives(self) -> Any:
-        return self._request("GET", "/api/v1/archives/")
+        return self._cached(
+            "archives", lambda: self._request("GET", "/api/v1/archives/")
+        )
 
     def get_archive(self, archive_id: str) -> Any:
         return self._request("GET", f"/api/v1/archives/{self._path_id(archive_id)}")
@@ -92,7 +133,9 @@ class BambuddyClient:
         return self._request("GET", "/api/v1/makerworld/status")
 
     def list_slicer_presets(self) -> Any:
-        return self._request("GET", "/api/v1/slicer/presets")
+        return self._cached(
+            "slicer_presets", lambda: self._request("GET", "/api/v1/slicer/presets")
+        )
 
     def import_makerworld_model(
         self,
@@ -106,41 +149,120 @@ class BambuddyClient:
             payload["profile_id"] = int(profile_id)
         if folder_id is not None:
             payload["folder_id"] = int(folder_id)
-        return self._request("POST", "/api/v1/makerworld/import", json=payload)
+        try:
+            return self._request(
+                "POST",
+                "/api/v1/makerworld/import",
+                json=payload,
+                timeout=self._upload_timeout,
+            )
+        finally:
+            self._invalidate_cache()
 
     def upload_library_file(
         self,
         *,
         filename: str,
-        content: bytes,
+        content: bytes | None = None,
+        file_obj: BinaryIO | None = None,
+        content_length: int | None = None,
         folder_id: int | str | None = None,
         generate_stl_thumbnails: bool = True,
     ) -> Any:
+        if (content is None) == (file_obj is None):
+            raise ValueError("Provide exactly one of content or file_obj.")
+
+        if content is not None:
+            stream: BinaryIO = io.BytesIO(content)
+            length = len(content)
+        else:
+            assert file_obj is not None
+            stream = file_obj
+            if content_length is not None:
+                length = int(content_length)
+            else:
+                length = _infer_stream_length(stream)
+
         params: dict[str, Any] = {}
         if folder_id is not None:
             params["folder_id"] = int(folder_id)
         params["generate_stl_thumbnails"] = str(generate_stl_thumbnails).lower()
-        return self._request_files(
-            "POST",
-            "/api/v1/library/files/",
-            files={"file": (filename, content, "application/octet-stream")},
-            params=params,
-        )
+
+        path = "/api/v1/library/files/"
+        self._validate_allowed_path("POST", path)
+        url = f"{self.base_url}{path}"
+        headers = {"X-API-Key": self._api_key}
+        try:
+            try:
+                response = self._client.upload_file(
+                    "POST",
+                    url,
+                    field_name="file",
+                    filename=filename,
+                    file_obj=stream,
+                    content_length=length,
+                    content_type="application/octet-stream",
+                    headers=headers,
+                    params=params,
+                    timeout=self._upload_timeout,
+                )
+            except (HttpTimeoutError, HttpError) as exc:
+                raise BambuddyConnectionError(
+                    f"Bambuddy request failed: {exc.__class__.__name__}"
+                ) from exc
+            return self._parse_json_response(response, path)
+        finally:
+            self._invalidate_cache()
 
     def slice_library_file(self, file_id: str, slice_options: Mapping[str, Any]) -> Any:
-        return self._request(
-            "POST",
-            f"/api/v1/library/files/{self._path_id(file_id)}/slice",
-            json=dict(slice_options),
-        )
+        try:
+            return self._request(
+                "POST",
+                f"/api/v1/library/files/{self._path_id(file_id)}/slice",
+                json=dict(slice_options),
+            )
+        finally:
+            self._invalidate_cache()
 
     def get_slice_job(self, job_id: str) -> Any:
         return self._request("GET", f"/api/v1/slice-jobs/{self._path_id(job_id)}")
 
-    def get_snapshot(self, printer_id: str) -> Any:
-        return self._request(
-            "GET", f"/api/v1/printers/{self._path_id(printer_id)}/camera/snapshot"
+    def get_snapshot(self, printer_id: str) -> dict[str, Any]:
+        path = f"/api/v1/printers/{self._path_id(printer_id)}/camera/snapshot"
+        response = self._raw_request("GET", path)
+        self._check_response_status(response, path)
+
+        raw_content_type = response.header("content-type") or "application/octet-stream"
+        content_type = (
+            raw_content_type.split(";", 1)[0].strip().lower()
+            or "application/octet-stream"
         )
+        body = response.body or b""
+
+        if "json" in content_type:
+            try:
+                parsed = response.json()
+            except (UnicodeDecodeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                return dict(self._redact_response(parsed))
+        elif body.lstrip().startswith(b"{"):
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                return dict(self._redact_response(parsed))
+
+        digest = hashlib.sha256(body).hexdigest()
+        return {
+            "printer_id": str(printer_id),
+            "snapshot_id": f"snap_{digest[:16]}",
+            "content_type": content_type,
+            "size_bytes": len(body),
+            "sha256": digest,
+            "captured_at": _utc_now_iso(),
+        }
 
     def list_queue(self) -> Any:
         return self._request("GET", "/api/v1/queue/")
@@ -152,15 +274,25 @@ class BambuddyClient:
         item_id = str(job_id).removeprefix("queue-")
         item = self.get_queue_item(item_id)
         return {
-            "job_id": str(item.get("id", item_id)) if isinstance(item, dict) else item_id,
-            "status": str(item.get("status", "unknown")) if isinstance(item, dict) else "unknown",
+            "job_id": str(item.get("id", item_id))
+            if isinstance(item, dict)
+            else item_id,
+            "status": str(item.get("status", "unknown"))
+            if isinstance(item, dict)
+            else "unknown",
             "queue_item": item,
         }
 
     def queue_print(self, plan: dict[str, Any]) -> Any:
         if plan.get("_print_concierge_confirmed") is not True:
-            raise BambuddyError("queue_print requires an approved Print Concierge gateway payload.")
-        result = self._request("POST", "/api/v1/queue/", json=self._queue_payload(plan))
+            raise BambuddyError(
+                "queue_print requires an approved Print Concierge gateway payload."
+            )
+        payload = self._queue_payload(plan)
+        try:
+            result = self._request("POST", "/api/v1/queue/", json=payload)
+        finally:
+            self._invalidate_cache()
         if not isinstance(result, dict):
             raise BambuddyAmbiguousActionError(
                 "Queue response did not include a job id; print state is ambiguous."
@@ -176,64 +308,83 @@ class BambuddyClient:
             "queue_item": result,
         }
 
-    def _request(
-        self, method: str, path: str, *, json: dict[str, Any] | None = None
-    ) -> Any:
-        method = method.upper()
-        self._validate_allowed_path(method, path)
-        url = f"{self.base_url}{path}"
-        headers = {"X-API-Key": self._api_key}
-        try:
-            response = self._client.request(method, url, headers=headers, json=json)
-        except httpx.HTTPError as exc:
-            raise BambuddyConnectionError(
-                f"Bambuddy request failed: {exc.__class__.__name__}"
-            ) from exc
+    def _cached(self, key: str, loader: Callable[[], Any]) -> Any:
+        if self._cache_ttl <= 0.0:
+            return loader()
+        now = time.monotonic()
+        with self._cache_lock:
+            entry = self._cache.get(key)
+            if entry is not None:
+                expires_at, cached_value = entry
+                if now < expires_at:
+                    return copy.deepcopy(cached_value)
+                self._cache.pop(key, None)
+        value = loader()
+        stored_at = time.monotonic()
+        with self._cache_lock:
+            self._cache[key] = (stored_at + self._cache_ttl, copy.deepcopy(value))
+        return copy.deepcopy(value)
 
-        if response.status_code == 404:
-            raise BambuddyNotFoundError(f"Bambuddy resource not found: {path}")
-        if response.status_code >= 400:
-            raise BambuddyError(
-                f"Bambuddy request failed with status {response.status_code}: {path}"
-            )
-        if not response.content:
-            return None
-        return self._redact_response(response.json())
+    def _invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._cache.clear()
 
-    def _request_files(
+    def _raw_request(
         self,
         method: str,
         path: str,
         *,
-        files: Mapping[str, Any],
-        params: Mapping[str, Any] | None = None,
-    ) -> Any:
-        method = method.upper()
-        self._validate_allowed_path(method, path)
+        json: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> HttpResponse:
+        method_upper = method.upper()
+        self._validate_allowed_path(method_upper, path)
         url = f"{self.base_url}{path}"
         headers = {"X-API-Key": self._api_key}
+        effective_timeout = self._timeout if timeout is None else float(timeout)
         try:
-            response = self._client.request(
-                method,
+            return self._client.request(
+                method_upper,
                 url,
                 headers=headers,
-                files=files,
-                params=dict(params or {}),
+                json_body=json,
+                timeout=effective_timeout,
             )
-        except httpx.HTTPError as exc:
+        except (HttpTimeoutError, HttpError) as exc:
             raise BambuddyConnectionError(
                 f"Bambuddy request failed: {exc.__class__.__name__}"
             ) from exc
 
-        if response.status_code == 404:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        response = self._raw_request(method, path, json=json, timeout=timeout)
+        return self._parse_json_response(response, path)
+
+    def _check_response_status(self, response: HttpResponse, path: str) -> None:
+        if response.status == 404:
             raise BambuddyNotFoundError(f"Bambuddy resource not found: {path}")
-        if response.status_code >= 400:
+        if response.status >= 400:
             raise BambuddyError(
-                f"Bambuddy request failed with status {response.status_code}: {path}"
+                f"Bambuddy request failed with status {response.status}: {path}"
             )
-        if not response.content:
+
+    def _parse_json_response(self, response: HttpResponse, path: str) -> Any:
+        self._check_response_status(response, path)
+        if not response.body:
             return None
-        return self._redact_response(response.json())
+        try:
+            parsed = response.json()
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise BambuddyError(
+                f"Bambuddy returned invalid JSON for {path}"
+            ) from exc
+        return self._redact_response(parsed)
 
     @classmethod
     def _validate_allowed_path(cls, method: str, path: str) -> None:
@@ -294,7 +445,7 @@ class BambuddyClient:
         if printer_id is None:
             raise BambuddyError("approved queue payload requires a printer_id")
         material = str(plan.get("material_profile", "")).split("/", 1)[0].strip()
-        payload = {
+        payload: dict[str, Any] = {
             "bed_levelling": True,
             "flow_cali": False,
             "gcode_injection": False,
@@ -326,8 +477,30 @@ class BambuddyClient:
         if isinstance(value, dict):
             return {
                 key: "<redacted>"
-                if str(key).lower() in cls._SENSITIVE_RESPONSE_KEYS
+                if str(key).lower().replace("-", "_") in cls._SENSITIVE_RESPONSE_KEYS
                 else cls._redact_response(item)
                 for key, item in value.items()
             }
         return value
+
+
+def _infer_stream_length(file_obj: BinaryIO) -> int:
+    try:
+        pos = file_obj.tell()
+        file_obj.seek(0, io.SEEK_END)
+        end = file_obj.tell()
+        file_obj.seek(pos)
+        return max(0, end - pos)
+    except (AttributeError, OSError, io.UnsupportedOperation) as exc:
+        raise ValueError(
+            "content_length is required when uploading from a non-seekable file_obj."
+        ) from exc
+
+
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )

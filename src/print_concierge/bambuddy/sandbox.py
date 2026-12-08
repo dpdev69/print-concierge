@@ -4,9 +4,14 @@ import copy
 import hashlib
 import json
 from collections.abc import Mapping
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, BinaryIO
 
-from print_concierge.bambuddy.client import BambuddyClient, BambuddyError, BambuddyNotFoundError
+from print_concierge.bambuddy.client import (
+    BambuddyClient,
+    BambuddyError,
+    BambuddyNotFoundError,
+)
 
 
 SANDBOX_PRINTERS: tuple[dict[str, Any], ...] = (
@@ -30,7 +35,10 @@ SANDBOX_ARCHIVES: tuple[dict[str, Any], ...] = (
         "profile": "0.20mm Standard",
         "source": "bambuddy://sandbox/archives/101",
         "file_name": "headphone-cable-holder-demo.3mf",
+        "file_type": "gcode.3mf",
         "file_hash": "sha256:sandbox-headphone-cable-holder",
+        "estimated_minutes": 42,
+        "estimated_grams": 18.5,
     },
 )
 
@@ -61,20 +69,53 @@ class SandboxBambuddyClient:
         *,
         printers: tuple[Mapping[str, Any], ...] | None = None,
         archives: tuple[Mapping[str, Any], ...] | None = None,
+        library_files: tuple[Mapping[str, Any], ...] | None = None,
         slicer_presets: Mapping[str, Any] | None = None,
         makerworld_status: Mapping[str, Any] | None = None,
     ) -> None:
-        self._printers = tuple(copy.deepcopy(dict(item)) for item in (printers or SANDBOX_PRINTERS))
-        self._archives = tuple(copy.deepcopy(dict(item)) for item in (archives or SANDBOX_ARCHIVES))
-        self._slicer_presets = copy.deepcopy(dict(slicer_presets or SANDBOX_SLICER_PRESETS))
-        self._makerworld_status = copy.deepcopy(dict(makerworld_status or SANDBOX_MAKERWORLD_STATUS))
+        self._printers = tuple(
+            copy.deepcopy(dict(item)) for item in (printers or SANDBOX_PRINTERS)
+        )
+        self._archives = tuple(
+            copy.deepcopy(dict(item)) for item in (archives or SANDBOX_ARCHIVES)
+        )
+        self._slicer_presets = copy.deepcopy(
+            dict(slicer_presets or SANDBOX_SLICER_PRESETS)
+        )
+        self._makerworld_status = copy.deepcopy(
+            dict(makerworld_status or SANDBOX_MAKERWORLD_STATUS)
+        )
+        self._library_files: dict[str, dict[str, Any]] = {}
+        self._next_library_id = 1001
+        for raw_file in library_files or ():
+            item = copy.deepcopy(dict(raw_file))
+            file_id = str(item.get("id") or item.get("library_file_id") or self._next_library_id)
+            item.setdefault("id", file_id)
+            item.setdefault("library_file_id", file_id)
+            self._library_files[file_id] = item
+            try:
+                self._next_library_id = max(self._next_library_id, int(file_id) + 1)
+            except ValueError:
+                pass
         self._queue_items: dict[str, dict[str, Any]] = {}
 
     def __repr__(self) -> str:
         return "SandboxBambuddyClient(network=False, hardware=False)"
 
+    def __enter__(self) -> "SandboxBambuddyClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        return None
+
     def list_printers(self) -> list[dict[str, Any]]:
         return copy.deepcopy(list(self._printers))
+
+    def get_printer(self, printer_id: str) -> dict[str, Any]:
+        return copy.deepcopy(dict(self._find_printer(printer_id)))
 
     def get_printer_status(self, printer_id: str) -> dict[str, Any]:
         printer = self._find_printer(printer_id)
@@ -88,6 +129,75 @@ class SandboxBambuddyClient:
 
     def list_archives(self) -> list[dict[str, Any]]:
         return copy.deepcopy(list(self._archives))
+
+    def get_archive(self, archive_id: str) -> dict[str, Any]:
+        needle = str(archive_id)
+        for archive in self._archives:
+            if needle in {str(archive.get("archive_id")), str(archive.get("id"))}:
+                return copy.deepcopy(dict(archive))
+        raise BambuddyNotFoundError(f"Sandbox archive not found: {archive_id}")
+
+    def get_library_file(self, file_id: str) -> dict[str, Any]:
+        key = str(file_id)
+        item = self._library_files.get(key)
+        if item is None:
+            raise BambuddyNotFoundError(f"Sandbox library file not found: {file_id}")
+        return copy.deepcopy(item)
+
+    def upload_library_file(
+        self,
+        *,
+        filename: str,
+        content: bytes | None = None,
+        file_obj: BinaryIO | None = None,
+        content_length: int | None = None,
+        folder_id: int | str | None = None,
+        generate_stl_thumbnails: bool = True,
+    ) -> dict[str, Any]:
+        if (content is None) == (file_obj is None):
+            raise ValueError("Provide exactly one of content or file_obj.")
+        if content is not None:
+            data = bytes(content)
+        else:
+            assert file_obj is not None
+            data = (
+                file_obj.read(int(content_length))
+                if content_length is not None
+                else file_obj.read()
+            )
+        digest = hashlib.sha256(data).hexdigest()
+        file_type = _infer_file_type(filename)
+        file_id = str(self._next_library_id)
+        self._next_library_id += 1
+        item: dict[str, Any] = {
+            "id": file_id,
+            "library_file_id": file_id,
+            "filename": filename,
+            "file_name": filename,
+            "file_type": file_type,
+            "file_size": len(data),
+            "file_hash": f"sha256:{digest}",
+            "folder_id": str(folder_id) if folder_id is not None else None,
+            "generate_stl_thumbnails": bool(generate_stl_thumbnails),
+            "sandbox": True,
+        }
+        self._library_files[file_id] = copy.deepcopy(item)
+        return copy.deepcopy(item)
+
+    def get_snapshot(self, printer_id: str) -> dict[str, Any]:
+        printer = self._find_printer(printer_id)
+        resolved_id = str(printer.get("printer_id") or printer.get("id") or printer_id)
+        payload = f"sandbox-snapshot:{resolved_id}".encode("utf-8")
+        digest = hashlib.sha256(payload).hexdigest()
+        return {
+            "printer_id": resolved_id,
+            "snapshot_id": f"snap_{digest[:16]}",
+            "content_type": "image/jpeg",
+            "size_bytes": len(payload),
+            "sha256": digest,
+            "captured_at": _utc_now_iso(),
+            "sandbox": True,
+        }
 
     def list_slicer_presets(self) -> dict[str, Any]:
         return copy.deepcopy(self._slicer_presets)
@@ -107,7 +217,9 @@ class SandboxBambuddyClient:
 
     def queue_print(self, plan: Mapping[str, Any]) -> dict[str, Any]:
         if plan.get("_print_concierge_confirmed") is not True:
-            raise BambuddyError("queue_print requires an approved Print Concierge gateway payload.")
+            raise BambuddyError(
+                "queue_print requires an approved Print Concierge gateway payload."
+            )
 
         queue_payload = BambuddyClient._queue_payload(dict(plan))
         job_id = self._queue_id(plan, queue_payload)
@@ -149,7 +261,9 @@ class SandboxBambuddyClient:
         raise BambuddyNotFoundError(f"Sandbox printer not found: {printer_id}")
 
     @classmethod
-    def _queue_id(cls, plan: Mapping[str, Any], queue_payload: Mapping[str, Any]) -> str:
+    def _queue_id(
+        cls, plan: Mapping[str, Any], queue_payload: Mapping[str, Any]
+    ) -> str:
         identity = {
             "archive_id": queue_payload.get("archive_id"),
             "library_file_id": queue_payload.get("library_file_id"),
@@ -162,3 +276,26 @@ class SandboxBambuddyClient:
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
         return f"sandbox-queue-{digest[:12]}"
+
+
+def _infer_file_type(filename: str) -> str:
+    lower = filename.strip().lower()
+    if lower.endswith(".gcode.3mf"):
+        return "gcode.3mf"
+    if lower.endswith(".gcode"):
+        return "gcode"
+    for ext in ("3mf", "stl", "step", "stp", "obj", "amf"):
+        if lower.endswith(f".{ext}"):
+            return ext
+    if "." in lower:
+        return lower.rsplit(".", 1)[-1] or "unknown"
+    return "unknown"
+
+
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )

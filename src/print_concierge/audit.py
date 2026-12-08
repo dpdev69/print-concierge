@@ -13,10 +13,13 @@ REDACTED = "[REDACTED]"
 SENSITIVE_KEY_PARTS = (
     "api_key",
     "apikey",
+    "x_api_key",
     "authorization",
     "bearer",
     "access_code",
     "accesscode",
+    "password",
+    "secret",
     "serial",
     "camera_url",
     "confirmation_token",
@@ -61,11 +64,12 @@ def redact_secrets(value: Any) -> Any:
 
 class AuditLogger:
     def __init__(self, path: Optional[Path] = None) -> None:
-        self.path = path
+        self.path = Path(path) if path is not None else None
         self.events: List[Dict[str, Any]] = []
+        self._dir_ready = False
 
     @classmethod
-    def jsonl(cls, path: Path) -> "AuditLogger":
+    def jsonl(cls, path: Path | str) -> "AuditLogger":
         return cls(Path(path))
 
     @classmethod
@@ -90,11 +94,33 @@ class AuditLogger:
             self.events.append(payload)
             return payload
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.parent.chmod(0o700)
-        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(encoded)
-            handle.write("\n")
-        self.path.chmod(0o600)
+        if not self._dir_ready:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.path.parent.chmod(0o700)
+            except OSError:
+                pass
+            self._dir_ready = True
+
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+        existed = self.path.exists()
+        fd = os.open(
+            str(self.path),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o600,
+        )
+        try:
+            if not existed:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                handle.write(encoded)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
         return payload

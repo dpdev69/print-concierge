@@ -1,41 +1,79 @@
 # Print Concierge Workflow Reference
 
-Print Concierge is a thin safety workflow around Bambuddy. Use the high-level MCP tools rather than raw Bambuddy endpoints.
+Print Concierge v0.2 is a zero-dependency Python 3.11+ local CLI and built-in stdio JSON-RPC 2.0 MCP server for Bambuddy. Always use its curated tools or CLI rather than raw Bambuddy endpoints.
 
-## Local MCP Command
+## Running the MCP Server
 
-```sh
-uv run print-concierge-mcp
-```
-
-Example MCP client shape:
+Installed (`pip install .`):
 
 ```json
 {
   "mcpServers": {
     "print-concierge": {
-      "command": "uv",
-      "args": ["run", "print-concierge-mcp"],
+      "command": "print-concierge-mcp",
       "env": {
-        "BAMBUDDY_BASE_URL": "http://localhost:8000",
-        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}"
+        "BAMBUDDY_BASE_URL": "http://127.0.0.1:8000",
+        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}",
+        "PRINT_CONCIERGE_APPROVAL_MODE": "host_confirm"
       }
     }
   }
 }
 ```
 
-## Tool Order
+Zero-install directly from a cloned repository:
 
-1. Search: `search_archive_or_models(query, limit)`. This searches Bambuddy archives plus enabled public/model-search providers; public results are discovery only until imported/verified into a trusted archive.
-2. Import if needed: call `get_public_import_status()` before MakerWorld imports, then `import_public_candidate(selected, profile_id, folder_id)` for supported public candidates. MakerWorld uses Bambuddy import; Printables/Thingiverse require a trusted direct file URL. For source files, call `list_slicer_presets()` and pass explicit `slice_options`; use the returned verified `bambuddy_library` result.
-3. Inspect printer: `list_printers()` and `get_printer_status(printer_id)`.
-4. Prepare: `prepare_print_plan(selected, printer, material, profile, user_id, session_id)`.
-5. Request: `create_print_request(plan)` to create a pending local approval request.
-6. Wait: poll `get_print_request_status(request_id)` while the user reviews the exact request.
-7. Queue: after explicit user confirmation, call `queue_print_request(request_id)`.
-8. Monitor: `get_job_status(job_id)` after the request reports a queued job.
+```json
+{
+  "mcpServers": {
+    "print-concierge": {
+      "command": "python3",
+      "args": ["-m", "print_concierge.mcp"],
+      "env": {
+        "PYTHONPATH": "/path/to/print-concierge/src",
+        "BAMBUDDY_BASE_URL": "http://127.0.0.1:8000",
+        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}",
+        "PRINT_CONCIERGE_APPROVAL_MODE": "host_confirm"
+      }
+    }
+  }
+}
+```
 
-Public search results are candidates, not print authority. Queue only from a Bambuddy archive/imported trusted item through a scoped Print Concierge request id. Do not use broad Bambuddy MCP tools in the same production agent profile.
+## Exact 12 MCP Tools & Annotations
 
-V1.3 hardening incorporated skeptic feedback: expose one sensitive scoped tool, `queue_print_request(request_id)`, and no raw Bambuddy queue/start/pause/cancel tools. MCP hosts should mark that tool sensitive, require per-call confirmation, and keep queueing policy-gated, audited, capability-mode controlled, and manual-start by default.
+| # | Tool | Annotations | Notes |
+| --- | --- | --- | --- |
+| 1 | `list_printers` | `readOnlyHint=True` | Lists configured Bambuddy printers (redacted) |
+| 2 | `get_printer_status` | `readOnlyHint=True` | Active state and current task |
+| 3 | `get_printer_snapshot` | `readOnlyHint=True` | Snapshot metadata + SHA-256 (no camera URLs) |
+| 4 | `list_slicer_presets` | `readOnlyHint=True` | Bambuddy printer/process/filament presets |
+| 5 | `search_archive_or_models` | `readOnlyHint=True, openWorldHint=True` | Concurrent Bambuddy archive + Printables search; returns `results` and `provider_errors` |
+| 6 | `get_public_import_status` | `readOnlyHint=True` | Checks MakerWorld download availability |
+| 7 | `import_public_candidate` | `readOnlyHint=False, destructiveHint=False, openWorldHint=True` | Imports/verifies supported public candidates into Bambuddy library |
+| 8 | `prepare_print_plan` | `readOnlyHint=True` | Fetches fresh metadata from Bambuddy using `archive_id` or `library_file_id`; rejects local `file_path`/`file_bytes` |
+| 9 | `create_print_request` | `readOnlyHint=False, destructiveHint=False` | Persists pending request bound to SHA-256 `plan_hash` |
+| 10 | `get_print_request_status` | `readOnlyHint=True` | Reads request approval/queue state |
+| 11 | `queue_print_request` | `readOnlyHint=False, destructiveHint=True` | **Only** printer-queueing tool; submits stored request with `manual_start=true` |
+| 12 | `get_job_status` | `readOnlyHint=True` | Checks queued Bambuddy job status |
+
+## Step-by-Step Execution Order
+
+1. `search_archive_or_models(query, limit)` — inspect both `results` and `provider_errors`.
+2. Let the user pick a candidate. If it is a public listing:
+   - MakerWorld: call `get_public_import_status()` first, then `import_public_candidate(...)`.
+   - Printables / Thingiverse: only call `import_public_candidate(...)` when a trusted provider-domain direct file URL is available. For STL/source files, call `list_slicer_presets()` first and pass explicit preset refs in `slice_options`.
+   - Use the verified `library_file_id` returned by `import_public_candidate`.
+3. `list_printers()`, `get_printer_status(printer_id)`, and `get_printer_snapshot(printer_id)` as needed.
+4. `prepare_print_plan` with backend-verified `archive_id` or `library_file_id`, `printer_id`, `material`, and `profile`.
+5. `create_print_request(plan)` to generate a `request_id`.
+6. Present the exact plan summary and `risk_flags` to the user.
+7. After explicit user confirmation:
+   - In `host_confirm` mode (default): call `queue_print_request(request_id)` (the host prompts per call via `destructiveHint=True`).
+   - In `local_cli` mode: have the user approve locally via `print-concierge approvals approve <request_id>` (or `--queue`), then call `queue_print_request(request_id)` if not already queued.
+8. Poll `get_print_request_status(request_id)` and `get_job_status(job_id)`.
+
+## CLI Equivalents
+
+Every MCP action has a matching CLI subcommand (`print-concierge` or `PYTHONPATH=src python3 -m print_concierge`):
+`search`, `printers`, `status`, `snapshot`, `slicer-presets`, `archives`, `prepare`, `prepare-selected`, `import-public`, `import-status`, `request-print`, `queue-request`, `job-status`, `approvals {list,show,approve,reject}`, and `--version`.

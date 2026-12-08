@@ -15,8 +15,12 @@ class LocalArchiveSearchProvider(SearchProvider):
         return [dict(item) for item in self._archives]
 
     def search(self, query: str, **kwargs: Any) -> Sequence[ModelSearchResult]:
-        needle = query.casefold()
-        results = []
+        tokens = query.casefold().split()
+        limit = kwargs.get("limit")
+        limit_int = int(limit) if limit is not None else None
+        if limit_int is not None and limit_int <= 0:
+            return ()
+        results: list[ModelSearchResult] = []
         for item in self._archives:
             haystack = " ".join(
                 str(item.get(key, ""))
@@ -34,8 +38,10 @@ class LocalArchiveSearchProvider(SearchProvider):
                     "modelId",
                 )
             ).casefold()
-            if not needle or needle in haystack:
+            if not tokens or all(token in haystack for token in tokens):
                 results.append(_normalize_archive_item(item))
+                if limit_int is not None and len(results) >= limit_int:
+                    break
         return tuple(results)
 
     def select(self, archive_id: str, model_id: str | None = None) -> ModelSearchResult:

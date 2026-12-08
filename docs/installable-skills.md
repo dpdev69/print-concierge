@@ -1,68 +1,84 @@
-# Installable Skills
+# Installable Agent Skills
 
-Print Concierge publishes a canonical skill plus host-specific shims. The skill teaches agents to use the curated MCP/CLI workflow and never raw Bambuddy control.
+Print Concierge ships a universal Agent Skill (`skills/print-concierge/`) plus lightweight host shims for Claude, Codex, Hermes, and OpenClaw. All packages route optional chat clients through the exact 12-tool zero-dependency MCP server (or standalone CLI fallback) and never expose raw Bambuddy controls.
 
-V1.3 hardening incorporated skeptic feedback into the package contract: every host package exposes one sensitive scoped tool, `queue_print_request(request_id)`, and no raw Bambuddy queue/start/pause/cancel tools. Queueing is policy-gated, audited, capability-mode controlled, and manual-start by default.
-
-## Canonical Package
+## Canonical Skill Package
 
 - Skill root: `skills/print-concierge/`
-- Main skill: `skills/print-concierge/SKILL.md`
-- Progressive references: `skills/print-concierge/references/workflow.md` and `skills/print-concierge/references/safety.md`
-- Registry metadata: `skills/print-concierge/agents/openai.yaml`
+- Main skill: [`skills/print-concierge/SKILL.md`](../skills/print-concierge/SKILL.md)
+- References:
+  - [`skills/print-concierge/references/workflow.md`](../skills/print-concierge/references/workflow.md)
+  - [`skills/print-concierge/references/safety.md`](../skills/print-concierge/references/safety.md)
+- Registry metadata: [`skills/print-concierge/agents/openai.yaml`](../skills/print-concierge/agents/openai.yaml)
 
-## Local Install Paths
+## Host Shims
 
-- Claude: copy or symlink `packages/claude/SKILL.md`; add the MCP example from `packages/claude/claude_desktop_config.example.json`.
-- Codex: copy or symlink `packages/codex/print-concierge/` into the Codex skills directory.
-- Hermes: load `packages/hermes/skill.yaml`; `handler.js` exports the MCP command and safety metadata.
-- OpenClaw: copy or symlink `packages/openclaw/print-concierge/` into the OpenClaw skills directory.
+| Host | Path | Setup |
+| --- | --- | --- |
+| **Claude Desktop / Claude Code** | `packages/claude/` | Copy or symlink `packages/claude/SKILL.md`; merge `packages/claude/claude_desktop_config.example.json`. |
+| **Codex** | `packages/codex/print-concierge/` | Copy or symlink into your Codex skills directory. |
+| **Hermes** | `packages/hermes/` | Load `packages/hermes/skill.yaml`; `handler.js` exports the MCP command, 12 tool names, and safety contract. |
+| **OpenClaw** | `packages/openclaw/print-concierge/` | Copy or symlink into your OpenClaw skills directory. |
 
-## MCP Server
+## MCP Server Configuration
 
-Run the local MCP server from the repository:
-
-```sh
-uv run print-concierge-mcp
-```
-
-Example client configuration:
+With Print Concierge installed (`pip install .`):
 
 ```json
 {
   "mcpServers": {
     "print-concierge": {
-      "command": "uv",
-      "args": ["run", "print-concierge-mcp"],
+      "command": "print-concierge-mcp",
       "env": {
-        "BAMBUDDY_BASE_URL": "http://localhost:8000",
-        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}"
+        "BAMBUDDY_BASE_URL": "http://127.0.0.1:8000",
+        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}",
+        "PRINT_CONCIERGE_APPROVAL_MODE": "host_confirm"
       }
     }
   }
 }
 ```
 
-Keep Bambuddy credentials in the runtime environment, with least privilege. Do not put secret values in skill files, agent memory, logs, or chat.
+Or zero-install directly from a cloned repository (Python 3.11+ stdlib only):
 
-MCP hosts should mark `queue_print_request(request_id)` as sensitive printer-control authority and require per-call confirmation. If the host cannot enforce that, run a search-only or prepare-only sandbox/demo mode profile instead of a production queue-enabled profile.
-
-Public model-site search is enabled by default through 3DSEARCH, which indexes MakerWorld, Printables, Thingiverse, and other model platforms. Those public hits are discovery candidates until imported/verified. Use `get_public_import_status` before MakerWorld imports, then `import_public_candidate` for supported MakerWorld candidates. `import_public_candidate` also supports Printables/Thingiverse candidates that include a trusted direct file URL; source files must use explicit preset refs from `list_slicer_presets` through `slice_options` before they can become queueable. The queueing path still requires a Bambuddy archive/imported trusted item plus a scoped `queue_print_request(request_id)` call for an existing request. For archive-only/local-only mode:
-
-```sh
-export PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED=false
+```json
+{
+  "mcpServers": {
+    "print-concierge": {
+      "command": "python3",
+      "args": ["-m", "print_concierge.mcp"],
+      "env": {
+        "PYTHONPATH": "/path/to/print-concierge/src",
+        "BAMBUDDY_BASE_URL": "http://127.0.0.1:8000",
+        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}",
+        "PRINT_CONCIERGE_APPROVAL_MODE": "host_confirm"
+      }
+    }
+  }
+}
 ```
 
-To use a private search gateway instead, configure `PRINT_CONCIERGE_MAKERWORLD_SEARCH_URL`, `PRINT_CONCIERGE_PRINTABLES_SEARCH_URL`, or `PRINT_CONCIERGE_EXTERNAL_SEARCH_PROVIDERS`.
+## Exact 12-Tool Contract
 
-## Registry-Ready Paths
+Every host package aligns with the built-in MCP server's 12 tools:
 
-- Canonical OpenAI/Codex package: `skills/print-concierge/`
-- Claude shim: `packages/claude/`
-- Codex shim: `packages/codex/print-concierge/`
-- Hermes shim: `packages/hermes/`
-- OpenClaw shim: `packages/openclaw/print-concierge/`
+1. `list_printers` (`readOnlyHint=True`)
+2. `get_printer_status` (`readOnlyHint=True`)
+3. `get_printer_snapshot` (`readOnlyHint=True`)
+4. `list_slicer_presets` (`readOnlyHint=True`)
+5. `search_archive_or_models` (`readOnlyHint=True, openWorldHint=True`)
+6. `get_public_import_status` (`readOnlyHint=True`)
+7. `import_public_candidate` (`readOnlyHint=False, destructiveHint=False, openWorldHint=True`)
+8. `prepare_print_plan` (`readOnlyHint=True`)
+9. `create_print_request` (`readOnlyHint=False, destructiveHint=False`)
+10. `get_print_request_status` (`readOnlyHint=True`)
+11. `queue_print_request` (`readOnlyHint=False, destructiveHint=True`)
+12. `get_job_status` (`readOnlyHint=True`)
 
-## Safety Contract
+## Safety Guarantees Across Every Package
 
-Every host package must preserve these rules: explicit user confirmation before queueing, one sensitive scoped tool via `queue_print_request(request_id)` only, no raw Bambuddy queue/start/pause/cancel tools, exact print job binding, untrusted model metadata, no secret exposure, least privilege Bambuddy credentials, policy-gated and audited queueing, capability-mode controlled runtime authority, manual-start by default, and no direct start.
+- **0% AI in Print Concierge**: The skill instructs an optional chat client; the local Python backend owns policy, verification, hashing, and redaction.
+- **Explicit confirmation**: `queue_print_request(request_id)` is the sole printer-queueing tool and advertises `destructiveHint=True` for MCP per-call prompts (`PRINT_CONCIERGE_APPROVAL_MODE=host_confirm`). For hosts that cannot enforce per-call confirmation, set `PRINT_CONCIERGE_APPROVAL_MODE=local_cli` (strict out-of-band CLI approval) or `PRINT_CONCIERGE_CAPABILITY_MODE=prepare_only`.
+- **No raw printer control**: No `start_print`, `pause`, or `cancel` routes exist in the gateway; keep broad `bambuddy-mcp` tools out of the same agent profile.
+- **Public search separation**: Default Printables GraphQL search returns discovery candidates plus explicit `provider_errors`. Public models must be imported and verified into Bambuddy before `prepare_print_plan` accepts their `archive_id` or `library_file_id`.
+- **No secrets in skill files**: Keep `BAMBUDDY_API_KEY` in the runtime environment only.

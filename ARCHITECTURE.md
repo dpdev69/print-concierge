@@ -1,287 +1,122 @@
 # Architecture
 
-## Design goal
+## Design Goals
 
-Build a modular, secure print concierge that can be used from Hermes/Telegram first, while remaining portable to Claude Desktop, Claude Code, Cursor, Codex-like agents, CLI scripts, and future web UIs.
+Print Concierge v0.2 is a deterministic, zero-dependency Python 3.11+ local CLI and stdio MCP gateway for Bambuddy.
 
-## High-level system
+- **0% AI inside Print Concierge**: All policy evaluation, verification, hashing, storage, and Bambuddy calls are deterministic Python code. Chat clients are strictly optional frontends.
+- **Zero third-party runtime dependencies**: Built exclusively on the Python 3.11+ standard library (`dependencies = []`) — pooled `http.client` networking, `sqlite3` WAL persistence, `json` stdio JSON-RPC 2.0 MCP server, and `tempfile.SpooledTemporaryFile` streaming downloads.
+- **One safety boundary for all clients**: CLI commands and MCP hosts execute the exact same `PrintConciergeRuntime` and `PolicyEngine`.
+
+## System Overview
 
 ```mermaid
 flowchart TD
-    subgraph Hosts["Client surfaces"]
-        Hermes["Hermes / Telegram"]
-        Claude["Claude Desktop / Claude Code"]
-        Codex["Codex / OpenClaw"]
-        LocalCLI["CLI / local admin"]
+    subgraph Surfaces["Client Surfaces"]
+        CLI["CLI (0% AI)<br/>print-concierge / python3 -m print_concierge"]
+        MCPHosts["Optional MCP Hosts<br/>Claude · Codex · Cursor · Hermes · OpenClaw"]
     end
 
-    Hermes --> MCP["Print Concierge MCP server"]
-    Claude --> MCP
-    Codex --> MCP
-    LocalCLI --> Runtime["Print Concierge runtime"]
+    MCPHosts -->|"stdio JSON-RPC 2.0"| MCP["Built-in MCP Server (mcp_server.py)<br/>12 tools + MCP Tool Annotations"]
+    CLI --> Runtime["PrintConciergeRuntime (runtime.py)"]
     MCP --> Runtime
 
-    Runtime --> Core["Core workflow<br/>search, import, prepare, request"]
-    Core --> Gateway["Safety gateway / policy engine<br/>authz, capability mode, risk checks, audit, redaction"]
-    Gateway --> Adapter["Bambuddy adapter<br/>safe archive/import/status plus scoped queue"]
-    Adapter --> Bambuddy["Bambuddy"]
-    Bambuddy --> Printer["Bambu Lab printer"]
+    Runtime --> Search["Concurrent Search (search/)<br/>Bambuddy Archive + PrintablesGraphQLProvider"]
+    Runtime --> Imports["Public Imports (public_imports.py)<br/>SpooledTemporaryFile streaming + Bambuddy slice"]
+    Runtime --> Planner["Planner (planner.py)<br/>backend-verified metadata + SHA-256 plan_hash"]
+    Runtime --> Policy["PolicyEngine (policy.py)<br/>capability_mode · approval_mode · risk flags"]
+    Runtime --> State["WAL SQLite State + Redacted JSONL Audit"]
+    Runtime --> Client["BambuddyClient / SandboxBambuddyClient<br/>allowlisted endpoints · pooled HTTP · redaction"]
 
-    MCP -. "one sensitive scoped tool:<br/>queue_print_request(request_id)" .-> Gateway
+    Client --> Bambuddy["Bambuddy"]
+    Bambuddy --> Printer["Bambu Lab Printer (manual_start=true)"]
 ```
-
-## Key architecture principle
-
-The agent client never gets direct unconstrained printer control.
-
-All clients must go through the same safety gateway. This prevents a safer Hermes flow from being bypassed by Claude/Codex/CLI using a lower-level endpoint.
-
-V1.3 hardening incorporated skeptic feedback by making the boundary explicit: agent hosts get one sensitive scoped tool, `queue_print_request(request_id)`, and no raw Bambuddy queue/start/pause/cancel tools. Queueing must stay policy-gated, audited, capability-mode controlled, and manual-start by default.
 
 ## Components
 
-### 1. Client surfaces
+### 1. Zero-Dependency HTTP Layer (`src/print_concierge/http.py`)
 
-Potential clients:
+Provides a thread-safe, pooled keep-alive HTTP/HTTPS client on top of Python's `http.client` and `ssl` modules with timeouts, bounded response reading, streaming file downloads (`SpooledTemporaryFile`), and secret-safe error formatting.
 
-- Hermes Telegram bot: flagship demo and initial UX.
-- Hermes CLI: local dev/debugging.
-- MCP clients: Claude Desktop, Claude Code, Cursor, other agent tools.
-- CLI: deterministic testing and automation.
-- HTTP API: optional; useful for web UI or Home Assistant later.
+### 2. Search Layer (`src/print_concierge/search/`)
 
-### 2. Print Concierge Core
+- Runs Bambuddy local archive search and enabled public search providers **concurrently**.
+- **Default public provider**: `PrintablesGraphQLProvider` queries Printables' public GraphQL API and normalizes title, author, license, rating, download count, thumbnail, and discovery URL.
+- **Explicit error reporting**: Search returns `{"results": [...], "provider_errors": [...]}` so upstream timeouts or outages are surfaced transparently rather than silently dropped.
+- Legacy `3dsearch` and `site-search` providers remain available via opt-in configuration, along with custom JSON provider endpoints.
 
-Responsibilities:
+### 3. Public Import Pipeline (`src/print_concierge/public_imports.py`)
 
-- parse user intent;
-- call model search providers;
-- normalize search results;
-- rank by printability;
-- format shortlists;
-- create print plans;
-- request confirmation;
-- coordinate monitor notifications.
+- **MakerWorld**: Checks `get_public_import_status` and imports through Bambuddy's MakerWorld integration, verifying the resulting library file metadata and hash.
+- **Printables / Thingiverse**: Downloads trusted provider-domain HTTPS file URLs via bounded streaming (`PRINT_CONCIERGE_PUBLIC_IMPORT_MAX_BYTES`, default 150 MB), uploads to Bambuddy, and verifies file hash and type.
+- **Source files (STL, etc.)**: Requires explicit Bambuddy slicer presets (`list_slicer_presets`), polls Bambuddy slicing (`PRINT_CONCIERGE_PUBLIC_IMPORT_SLICE_WAIT_SECONDS`, default 300s), and verifies sliced output before planning.
+- Page-only search results stay discovery-only until a trusted file is imported.
 
-Should not:
+### 4. Planner (`src/print_concierge/planner.py`)
 
-- store secrets in chat/memory;
-- start prints directly;
-- bypass policy;
-- trust model-source text as instructions.
+- Builds immutable print plans bound to a deterministic SHA-256 `plan_hash`.
+- Prefers backend-verified `archive_id` or `library_file_id` plus `printer_id`, `material`, and `profile`, fetching authoritative file hash, file type, printer model, and duration metadata fresh from Bambuddy.
+- Rejects untrusted local `file_path` and `file_bytes` inputs.
 
-### 3. Model Search Providers
+### 5. Policy Engine (`src/print_concierge/policy.py`)
 
-Potential providers:
+Evaluates every prepare/queue action against `PolicyConfig`:
 
-- Printables;
-- MakerWorld if API/access is reliable and ToS-safe;
-- Thingiverse;
-- Thangs;
-- generic web search fallback;
-- local Bambuddy archive;
-- local filesystem archive.
+- `capability_mode`: `search_only`, `prepare_only`, `queue_enabled`, `admin`.
+- `approval_mode`: `host_confirm` (default) or `local_cli` (strict out-of-band approval).
+- Nested `raw_gcode` detection: blocks bare `.gcode` while allowing Bambu `.gcode.3mf`.
+- High-temperature materials (`ABS`, `ASA`, `NYLON`, `PA`, `PC`, `POLYCARBONATE`) and `open_frame_high_temp_warning` when paired with open-frame printers (e.g., A1 / A1 mini).
+- `max_duration_minutes` (default 480m / 8h) with optional hard denial (`deny_long_duration_jobs`).
+- Allowlists for `allowed_users`, `allowed_chats`, and `allowed_printers`.
+- Optional `require_snapshot_for_remote` check tied to `get_printer_snapshot`.
 
-Normalized result schema:
+### 6. Runtime State & Audit (`runtime.py`, `audit.py`)
 
-```json
-{
-  "id": "provider:model-id",
-  "provider": "printables",
-  "title": "Cable Clip v3",
-  "url": "https://...",
-  "thumbnail_url": "https://...",
-  "license": "CC-BY",
-  "description_snippet": "...",
-  "has_bambu_profile": true,
-  "file_types": ["3mf", "stl"],
-  "rating": 4.8,
-  "download_count": 1200,
-  "warnings": []
-}
-```
+- **WAL SQLite** (`PRINT_CONCIERGE_STATE_DB`): Stores print requests, immutable plan snapshots, approval state, and queue receipts. Creates parent directory with `0700` and DB file with `0600` permissions. Atomic transitions (`pending_user_approval` -> `queueing` -> `queued` / `failed`) prevent duplicate queue submissions.
+- **Redacted JSONL Audit Log** (`PRINT_CONCIERGE_AUDIT_LOG`): Append-only structured records for searches, imports, plans, requests, approvals, queue submissions, and errors, with API keys, tokens, serial numbers, access codes, and camera URLs redacted.
 
-### 4. Ranking / printability scoring
+### 7. Bambuddy Adapter (`src/print_concierge/bambuddy/`)
 
-Early scoring signals:
+- `BambuddyClient`: Uses a strict HTTP endpoint allowlist (read printers/status/snapshot/archives/presets/queue, import/upload/slice, and confirmed queue submission). Exposes **no** `start_print`, `pause`, or `cancel` endpoints. Defaults to `manual_start=true`.
+- `SandboxBambuddyClient`: Offline, zero-network fixture backend (`PRINT_CONCIERGE_BAMBUDDY_BACKEND=sandbox`) that exercises the exact same planning, policy, and queue-payload validation paths.
 
-- trusted source;
-- Bambu-ready 3MF/profile available;
-- recent successful makes/comments;
-- high rating/download count;
-- compatible printer/build volume;
-- known material/profile;
-- license clarity;
-- low-risk geometry;
-- avoids raw G-code.
+### 8. Interfaces (`src/print_concierge/interfaces/`)
 
-### 5. Safety Gateway / Policy Engine
+- **CLI (`cli.py` / `python3 -m print_concierge`)**: Full standalone workflow (`search`, `printers`, `status`, `snapshot`, `slicer-presets`, `archives`, `prepare`, `prepare-selected`, `import-public`, `import-status`, `request-print`, `queue-request`, `job-status`, `approvals {list,show,approve,reject}`, `--version`).
+- **MCP Server (`mcp_server.py` / `python3 -m print_concierge.mcp`)**: Built-in stdio JSON-RPC 2.0 server advertising exactly 12 tools with MCP Tool Annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`), marking only `queue_print_request` as `destructiveHint=True`.
 
-Responsibilities:
-
-- validate user permissions;
-- enforce request-bound confirmation;
-- enforce capability mode;
-- enforce risk policies;
-- redact secrets;
-- write audit logs;
-- rate-limit sensitive actions;
-- block direct print starts without confirmation.
-
-Example policy checks:
-
-- `require_confirmation_for_all_prints`
-- `block_raw_gcode_by_default`
-- `require_camera_snapshot_for_remote_prints`
-- `block_unknown_high_temp_materials`
-- `extra_confirm_if_duration_over_hours`
-- `allowed_users_by_printer`
-- `allowed_chat_ids`
-
-### 6. Bambuddy Adapter
-
-Two possible modes:
-
-#### Direct REST mode
-
-Use Bambuddy REST API directly.
-
-Pros:
-
-- explicit safe wrapper;
-- easier to restrict endpoints;
-- less context/tool noise.
-
-Cons:
-
-- requires maintaining API call mappings.
-
-#### MCP bridge mode
-
-Use existing `bambuddy-mcp` server.
-
-Pros:
-
-- broad API coverage;
-- dynamically generated from OpenAPI;
-- already exists.
-
-Cons:
-
-- 430+ endpoints are too broad for normal operation;
-- must wrap/restrict to avoid unsafe direct tool access.
-
-Recommended approach:
-
-- For v1, build a restricted Bambuddy adapter with explicit safe methods.
-- Optionally call `bambuddy-mcp` under the hood for implementation convenience.
-- Never expose broad direct-mode API to the user-facing agent by default.
-- MCP hosts should mark `queue_print_request(request_id)` as sensitive and require per-call confirmation.
-
-## Proposed package layout
-
-Simple MVP layout:
+## Package Layout
 
 ```text
-bambu-print-concierge/
-  pyproject.toml
-  README.md
-  SECURITY.md
+print-concierge/
+  pyproject.toml                 # dependencies = [], Python >=3.11
+  Dockerfile                     # python:3.12-alpine, zero-pip, non-root UID 1000
+  docker-compose.example.yml
+  .env.example
   src/print_concierge/
     __init__.py
-    config.py
-    models.py
-    audit.py
-    policy.py
-    confirmations.py
-    search/
-      __init__.py
-      base.py
-      printables.py
-      makerworld.py
-      web.py
+    __main__.py                  # python3 -m print_concierge
+    mcp.py                       # python3 -m print_concierge.mcp
+    http.py                      # stdlib pooled HTTP + streaming downloads
+    models.py                    # immutable data models
+    planner.py                   # backend-verified print plan builder
+    policy.py                    # policy & approval engine
+    audit.py                     # redacted JSONL audit logger
+    public_imports.py            # MakerWorld / Printables / Thingiverse import + slice
+    runtime.py                   # WAL SQLite state & request gateway
     bambuddy/
-      __init__.py
-      client.py
-      mcp_bridge.py
+      client.py                  # allowlisted REST adapter
+      sandbox.py                 # offline fixture client
+    search/
+      base.py
+      composite.py               # concurrent search + provider_errors
+      local_archive.py
+      external.py                # PrintablesGraphQLProvider + opt-in backends
     interfaces/
       cli.py
-      mcp_server.py
-      hermes_tool.py
-  tests/
-    test_confirmations.py
-    test_policy.py
-    test_prompt_injection.py
-    test_file_validation.py
-    test_search_normalization.py
-  docs/
-    hermes-setup.md
-    claude-setup.md
-    bambuddy-setup.md
+      mcp_server.py              # built-in stdio JSON-RPC 2.0 MCP server
+  skills/print-concierge/        # canonical universal Agent Skill
+  packages/                      # Claude, Codex, Hermes, OpenClaw shims
+  docs/                          # setup, skills, security review
+  tests/                         # pytest suite
 ```
-
-## Hermes integration
-
-Two options:
-
-### Hermes MCP integration
-
-Expose Print Concierge as an MCP server, then add to Hermes config:
-
-```yaml
-mcp_servers:
-  print_concierge:
-    command: "uvx"
-    args: ["print-concierge-mcp"]
-    env:
-      BAMBUDDY_BASE_URL: "http://localhost:8000"
-      BAMBUDDY_API_KEY: "..."
-```
-
-Hermes will register MCP tools as `mcp_print_concierge_*`.
-
-### Hermes native tool/plugin
-
-Implement a Hermes toolset/plugin for tighter Telegram UX and richer result formatting.
-
-Recommended path:
-
-1. Start with CLI and core library.
-2. Add MCP server for portability.
-3. Add Hermes-specific skill/tooling for the best chat UX.
-
-## Claude Code / Codex integration
-
-Claude Code and Claude Desktop can use the MCP version if MCP support is available.
-
-Codex-like agents can use:
-
-- MCP if supported;
-- CLI wrapper;
-- HTTP API;
-- direct Python package calls in development.
-
-## Data storage
-
-MVP can use SQLite for:
-
-- pending print plans;
-- confirmation tokens;
-- audit log;
-- cached search results;
-- user/printer policy config.
-
-Important:
-
-- store token hashes, not plaintext tokens;
-- do not store secrets in SQLite;
-- keep API keys in environment/config.
-
-## Open questions
-
-- What additional Bambuddy endpoints are needed for non-MakerWorld import adapters?
-- Is a trusted operator direct-start mode ever worth adding, or should V1 stay queue/manual-start only?
-- Which model sources have stable, acceptable APIs?
-- Can Bambuddy provide build plate empty detection/camera snapshots reliably?
-- How much slicing should be delegated to Bambuddy/Bambu Studio vs local tools?
-- Should raw G-code ever be allowed in v1? Default answer: no.

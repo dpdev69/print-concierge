@@ -29,13 +29,6 @@ class PrintPlanStatus(str, Enum):
     QUEUED = "queued"
 
 
-class ConfirmationChallengeStatus(str, Enum):
-    PENDING = "pending"
-    VERIFIED = "verified"
-    EXPIRED = "expired"
-    CANCELED = "canceled"
-
-
 def _require_non_empty(value: Optional[str], name: str) -> None:
     if value is None or not str(value).strip():
         raise ValueError(f"{name} is required")
@@ -48,8 +41,13 @@ def _utc_now_iso() -> str:
 def _normalize(value: Any, *, exclude_volatile: bool = False) -> Any:
     if isinstance(value, Enum):
         return value.value
-    if is_dataclass(value):
-        return _normalize(value.to_dict(), exclude_volatile=exclude_volatile)
+    if is_dataclass(value) and not isinstance(value, type):
+        if hasattr(value, "to_dict"):
+            return _normalize(value.to_dict(), exclude_volatile=exclude_volatile)
+        return _normalize(
+            {f.name: getattr(value, f.name) for f in fields(value)},
+            exclude_volatile=exclude_volatile,
+        )
     if isinstance(value, Mapping):
         result: Dict[str, Any] = {}
         for key, item in value.items():
@@ -166,38 +164,6 @@ class PrintPlan(SerializableDataclass):
 
 
 @dataclass(frozen=True)
-class ConfirmationChallenge(SerializableDataclass):
-    challenge_id: str
-    user_id: str
-    chat_id: str
-    job_id: str
-    file_hash: str
-    printer_id: str
-    material_profile: str
-    plan_hash: str
-    token_hash: str
-    expires_at: str
-    schema_version: int = SCHEMA_VERSION
-    status: ConfirmationChallengeStatus = ConfirmationChallengeStatus.PENDING
-    created_at: str = field(default_factory=_utc_now_iso)
-
-    def __post_init__(self) -> None:
-        for name in (
-            "challenge_id",
-            "user_id",
-            "chat_id",
-            "job_id",
-            "file_hash",
-            "printer_id",
-            "material_profile",
-            "plan_hash",
-            "token_hash",
-            "expires_at",
-        ):
-            _require_non_empty(getattr(self, name), name)
-
-
-@dataclass(frozen=True)
 class AuditEvent(SerializableDataclass):
     event_type: str
     actor_id: Optional[str] = None
@@ -210,27 +176,25 @@ class AuditEvent(SerializableDataclass):
         _require_non_empty(self.event_type, "event_type")
 
 
-@dataclass(frozen=True)
-class PolicyConfig(SerializableDataclass):
-    require_confirmation: bool = True
-    token_ttl_seconds: int = 300
-    allowed_sources: List[str] = field(default_factory=lambda: ["local", "archive"])
-    max_estimated_minutes_without_warning: int = 480
-    schema_version: int = SCHEMA_VERSION
-
-
-@dataclass(frozen=True)
-class PrinterStateSnapshot(SerializableDataclass):
-    printer_id: str
-    status: str
-    captured_at: str = field(default_factory=_utc_now_iso)
-    material_loaded: Optional[str] = None
-    bed_temperature_c: Optional[float] = None
-    nozzle_temperature_c: Optional[float] = None
-    queue_depth: Optional[int] = None
-    details: Dict[str, Any] = field(default_factory=dict)
-    schema_version: int = SCHEMA_VERSION
-
-    def __post_init__(self) -> None:
-        _require_non_empty(self.printer_id, "printer_id")
-        _require_non_empty(self.status, "status")
+def to_jsonable(value: Any) -> Any:
+    """Convert Print Concierge dataclasses and containers into plain JSON-serializable values."""
+    if isinstance(value, PrintPlan):
+        payload = value.to_dict()
+        payload["plan_hash"] = value.plan_hash
+        session_id = payload.get("slicer_settings", {}).get("session_id")
+        if session_id is not None:
+            payload["session_id"] = session_id
+        return payload
+    if hasattr(value, "to_public_dict"):
+        return to_jsonable(value.to_public_dict())
+    if hasattr(value, "to_dict"):
+        return to_jsonable(value.to_dict())
+    if isinstance(value, Enum):
+        return value.value
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: to_jsonable(getattr(value, item.name)) for item in fields(value)}
+    if isinstance(value, Mapping):
+        return {str(key): to_jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_jsonable(item) for item in value]
+    return value

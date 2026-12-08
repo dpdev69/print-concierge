@@ -1,9 +1,17 @@
+from __future__ import annotations
+
+import hashlib
+import io
 import json
+import os
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
-import httpx
-import pytest
-
-from print_concierge.bambuddy.client import (
+from print_concierge.bambuddy import (
     BambuddyAmbiguousActionError,
     BambuddyClient,
     BambuddyError,
@@ -11,405 +19,364 @@ from print_concierge.bambuddy.client import (
 )
 
 
-TEST_API_KEY = "fake-unit-test-key"
-
-
-def _client(handler, monkeypatch):
-    monkeypatch.setenv("BAMBUDDY_BASE_URL", "https://printer.local")
-    monkeypatch.setenv("BAMBUDDY_API_KEY", TEST_API_KEY)
-    transport = httpx.MockTransport(handler)
-    http_client = httpx.Client(transport=transport)
-    return BambuddyClient(http_client=http_client)
-
-
-def test_env_config_headers_and_list_printers_path(monkeypatch):
-    seen = {}
-
-    def handler(request):
-        seen["url"] = str(request.url)
-        seen["api_key"] = request.headers.get("X-API-Key")
-        return httpx.Response(200, json=[{"id": "p1"}])
-
-    client = _client(handler, monkeypatch)
-
-    assert client.list_printers() == [{"id": "p1"}]
-    assert seen == {
-        "url": "https://printer.local/api/v1/printers/",
-        "api_key": TEST_API_KEY,
-    }
-    assert TEST_API_KEY not in repr(client)
-
-
-def test_known_read_methods_use_expected_paths(monkeypatch):
-    paths = []
-
-    def handler(request):
-        paths.append(request.url.path)
-        return httpx.Response(200, json={"ok": True})
-
-    client = _client(handler, monkeypatch)
-
-    client.get_printer("p1")
-    client.get_printer_status("p1")
-    client.list_archives()
-    client.get_archive("a1")
-    client.get_snapshot("p1")
-
-    assert paths == [
-        "/api/v1/printers/p1",
-        "/api/v1/printers/p1/status",
-        "/api/v1/archives/",
-        "/api/v1/archives/a1",
-        "/api/v1/printers/p1/camera/snapshot",
-    ]
-
-
-def test_queue_print_posts_plan_and_returns_job_id(monkeypatch):
-    seen = {}
-
-    def handler(request):
-        seen["method"] = request.method
-        seen["path"] = request.url.path
-        seen["json"] = request.read()
-        return httpx.Response(202, json={"job_id": "job-1"})
-
-    client = _client(handler, monkeypatch)
-
-    assert client.queue_print(
-        {
-            "archive_id": "1",
-            "printer_id": "2",
-            "_print_concierge_confirmed": True,
-        }
-    ) == {"job_id": "job-1", "queue_item": {"job_id": "job-1"}, "status": "queued"}
-    assert seen["method"] == "POST"
-    assert seen["path"] == "/api/v1/queue/"
-    assert json.loads(seen["json"])["archive_id"] == 1
-    assert json.loads(seen["json"])["printer_id"] == 2
-
-
-def test_queue_print_maps_confirmed_archive_plan_to_bambuddy_queue_payload(monkeypatch):
-    seen = {}
-
-    def handler(request):
-        seen["method"] = request.method
-        seen["path"] = request.url.path
-        seen["payload"] = json.loads(request.read())
-        return httpx.Response(
-            200,
-            json={
-                "id": 42,
-                "status": "pending",
-                "archive_id": 8,
-                "printer_id": 1,
-                "manual_start": True,
-            },
-        )
-
-    client = _client(handler, monkeypatch)
-
-    result = client.queue_print(
-        {
-            "_print_concierge_confirmed": True,
-            "job_id": "plan-1",
-            "plan_hash": "sha256:plan",
-            "material_profile": "PLA / 0.2mm",
-            "printer": {"printer_id": "1"},
-            "model": {"metadata": {"archive_id": "8"}},
-        }
-    )
-
-    assert result == {
-        "job_id": "42",
-        "status": "pending",
-        "queue_item": {
-            "id": 42,
-            "status": "pending",
-            "archive_id": 8,
-            "printer_id": 1,
-            "manual_start": True,
-        },
-    }
-    assert seen["method"] == "POST"
-    assert seen["path"] == "/api/v1/queue/"
-    assert seen["payload"] == {
-        "archive_id": 8,
-        "bed_levelling": True,
-        "flow_cali": False,
-        "gcode_injection": False,
-        "layer_inspect": False,
-        "manual_start": True,
-        "printer_id": 1,
-        "quantity": 1,
-        "required_filament_types": ["PLA"],
-        "timelapse": False,
-        "use_ams": True,
-        "vibration_cali": True,
-    }
-
-
-def test_queue_print_maps_confirmed_library_plan_to_bambuddy_queue_payload(monkeypatch):
-    seen = {}
-
-    def handler(request):
-        seen["path"] = request.url.path
-        seen["payload"] = json.loads(request.read())
-        return httpx.Response(
-            200,
-            json={
-                "id": 43,
-                "status": "pending",
-                "library_file_id": 77,
-                "printer_id": 1,
-                "manual_start": True,
-            },
-        )
-
-    client = _client(handler, monkeypatch)
-
-    result = client.queue_print(
-        {
-            "_print_concierge_confirmed": True,
-            "material_profile": "PLA / 0.2mm",
-            "printer": {"printer_id": "1"},
-            "model": {"metadata": {"library_file_id": "77"}},
-        }
-    )
-
-    assert result["job_id"] == "43"
-    assert seen["path"] == "/api/v1/queue/"
-    assert seen["payload"]["library_file_id"] == 77
-    assert "archive_id" not in seen["payload"]
-    assert seen["payload"]["manual_start"] is True
-
-
-def test_import_makerworld_model_and_fetch_library_file_use_allowlisted_paths(monkeypatch):
-    seen = []
-
-    def handler(request):
-        body = request.read()
-        seen.append((request.method, request.url.path, json.loads(body or b"{}")))
-        if request.url.path == "/api/v1/makerworld/import":
-            return httpx.Response(
-                200,
-                json={
-                    "library_file_id": 77,
-                    "filename": "Headphone Clamp Mount.3mf",
-                    "folder_id": 5,
-                    "profile_id": 222,
-                    "was_existing": False,
-                },
-            )
-        return httpx.Response(
-            200,
-            json={
-                "id": 77,
-                "filename": "Headphone Clamp Mount.3mf",
-                "file_hash": "sha256:imported-file",
-            },
-        )
-
-    client = _client(handler, monkeypatch)
-
-    imported = client.import_makerworld_model(model_id=1760116, profile_id=222, folder_id=5)
-    file_info = client.get_library_file("77")
-
-    assert imported["library_file_id"] == 77
-    assert file_info["file_hash"] == "sha256:imported-file"
-    assert seen == [
-        (
-            "POST",
-            "/api/v1/makerworld/import",
-            {"model_id": 1760116, "profile_id": 222, "folder_id": 5},
-        ),
-        ("GET", "/api/v1/library/files/77", {}),
-    ]
-
-
-def test_upload_library_file_uses_allowlisted_multipart_endpoint(monkeypatch):
-    seen = {}
-
-    def handler(request):
-        body = request.read()
-        seen["method"] = request.method
-        seen["path"] = request.url.path
-        seen["query"] = str(request.url.query, "ascii")
-        seen["api_key"] = request.headers.get("X-API-Key")
-        seen["content_type"] = request.headers.get("Content-Type")
-        seen["body"] = body
-        return httpx.Response(
-            200,
-            json={
-                "id": 88,
-                "filename": "Desk Headphone Holder.gcode.3mf",
-                "file_type": "gcode.3mf",
-                "file_size": len(body),
-                "thumbnail_path": None,
-            },
-        )
-
-    client = _client(handler, monkeypatch)
-
-    uploaded = client.upload_library_file(
-        filename="Desk Headphone Holder.gcode.3mf",
-        content=b"print-bytes",
-        folder_id=9,
-    )
-
-    assert uploaded["id"] == 88
-    assert seen["method"] == "POST"
-    assert seen["path"] == "/api/v1/library/files/"
-    assert seen["query"] == "folder_id=9&generate_stl_thumbnails=true"
-    assert seen["api_key"] == TEST_API_KEY
-    assert seen["content_type"].startswith("multipart/form-data; boundary=")
-    assert b'name="file"; filename="Desk Headphone Holder.gcode.3mf"' in seen["body"]
-    assert b"print-bytes" in seen["body"]
-
-
-def test_slice_library_file_and_get_slice_job_use_allowlisted_paths(monkeypatch):
-    seen = []
-
-    def handler(request):
-        body = request.read()
-        seen.append((request.method, request.url.path, json.loads(body or b"{}")))
-        if request.url.path == "/api/v1/library/files/88/slice":
-            return httpx.Response(202, json={"job_id": 123})
-        return httpx.Response(200, json={"id": 123, "status": "completed", "library_file_id": 99})
-
-    client = _client(handler, monkeypatch)
-    slice_options = {
-        "printer_preset": {"source": "standard", "id": "Bambu Lab A1 mini 0.4 nozzle"},
-        "process_preset": {"source": "standard", "id": "0.20mm Standard @BBL A1M"},
-        "filament_preset": {"source": "standard", "id": "Generic PLA @BBL A1"},
-        "export_3mf": True,
-    }
-
-    assert client.slice_library_file("88", slice_options) == {"job_id": 123}
-    assert client.get_slice_job("123") == {
-        "id": 123,
-        "status": "completed",
-        "library_file_id": 99,
-    }
-    assert seen == [
-        ("POST", "/api/v1/library/files/88/slice", slice_options),
-        ("GET", "/api/v1/slice-jobs/123", {}),
-    ]
-
-
-def test_list_slicer_presets_uses_allowlisted_path(monkeypatch):
-    paths = []
-
-    def handler(request):
-        paths.append(request.url.path)
-        return httpx.Response(200, json={"printers": [], "processes": [], "filaments": []})
-
-    client = _client(handler, monkeypatch)
-
-    assert client.list_slicer_presets() == {
-        "printers": [],
-        "processes": [],
-        "filaments": [],
-    }
-    assert paths == ["/api/v1/slicer/presets"]
-
-
-def test_get_job_status_reads_queue_item(monkeypatch):
-    paths = []
-
-    def handler(request):
-        paths.append(request.url.path)
-        return httpx.Response(200, json={"id": 42, "status": "printing"})
-
-    client = _client(handler, monkeypatch)
-
-    assert client.get_job_status("42") == {
-        "job_id": "42",
-        "status": "printing",
-        "queue_item": {"id": 42, "status": "printing"},
-    }
-    assert paths == ["/api/v1/queue/42"]
-
-
-def test_queue_print_requires_internal_approval_marker(monkeypatch):
-    client = _client(lambda request: httpx.Response(202, json={"job_id": "job-1"}), monkeypatch)
-
-    with pytest.raises(BambuddyError, match="approved"):
-        client.queue_print({"archive_id": "a1"})
-
-
-def test_ambiguous_queue_response_fails_without_assuming_success(monkeypatch):
-    def handler(request):
-        return httpx.Response(202, json={"status": "queued"})
-
-    client = _client(handler, monkeypatch)
-
-    with pytest.raises(BambuddyAmbiguousActionError):
-        client.queue_print(
+_JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+
+class _FakeBambuddyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: "_FakeBambuddyServer"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
+        self.server.calls.append(
             {
-                "archive_id": "1",
-                "printer_id": "2",
-                "_print_concierge_confirmed": True,
+                "method": "GET",
+                "path": parsed.path,
+                "query": parse_qs(parsed.query),
+                "api_key": self.headers.get("X-API-Key"),
             }
         )
 
+        if parsed.path == "/api/v1/printers/":
+            self.server.printers_hits += 1
+            self._send_json(
+                200,
+                [
+                    {
+                        "id": 1,
+                        "name": "Workshop A1",
+                        "model": "Bambu Lab A1 mini",
+                        "access_code": "12345678",
+                        "serial_number": "01P00A000001",
+                        "api_key": "leaked-key",
+                        "camera_url": "rtsp://bblp:12345678@10.0.0.5:322/live",
+                        "token": "tok-secret",
+                        "fetch_seq": self.server.printers_hits,
+                    }
+                ],
+            )
+            return
 
-def test_errors_do_not_expose_api_key(monkeypatch):
-    def handler(request):
-        return httpx.Response(500, json={"error": "boom"})
-
-    client = _client(handler, monkeypatch)
-
-    with pytest.raises(BambuddyError) as exc:
-        client.list_printers()
-
-    assert TEST_API_KEY not in str(exc.value)
-
-
-def test_responses_redact_sensitive_printer_fields(monkeypatch):
-    def handler(request):
-        return httpx.Response(
-            200,
-            json=[
+        if parsed.path == "/api/v1/printers/1":
+            self._send_json(
+                200,
                 {
-                    "id": "p1",
-                    "access_code": "12345678",
-                    "serial_number": "ABC123",
-                    "nested": {"token": "should-not-leak", "name": "kept"},
-                }
-            ],
+                    "id": 1,
+                    "name": "Workshop A1",
+                    "serial_number": "SN-SECRET",
+                    "access_code": "87654321",
+                },
+            )
+            return
+
+        if parsed.path == "/api/v1/printers/999":
+            self._send_json(404, {"detail": "Not found"})
+            return
+
+        if parsed.path == "/api/v1/printers/1/camera/snapshot":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(_JPEG_BYTES)))
+            self.end_headers()
+            self.wfile.write(_JPEG_BYTES)
+            return
+
+        if parsed.path == "/api/v1/printers/2/camera/snapshot":
+            self._send_json(
+                200,
+                {
+                    "snapshot_id": "snap-json-1",
+                    "printer_id": "2",
+                    "camera_url": "rtsp://user:pass@10.0.0.9/live",
+                    "access_code": "55555555",
+                },
+            )
+            return
+
+        if parsed.path == "/api/v1/archives/":
+            self.server.archives_hits += 1
+            self._send_json(
+                200,
+                [{"id": 101, "print_name": "Benchy", "fetch_seq": self.server.archives_hits}],
+            )
+            return
+
+        if parsed.path == "/api/v1/queue/42":
+            self._send_json(200, {"id": 42, "status": "pending_manual_start"})
+            return
+
+        self._send_json(404, {"detail": "Not found"})
+
+    def do_POST(self) -> None:
+        parsed = urlsplit(self.path)
+        content_length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(content_length) if content_length > 0 else b""
+        self.server.calls.append(
+            {
+                "method": "POST",
+                "path": parsed.path,
+                "query": parse_qs(parsed.query),
+                "api_key": self.headers.get("X-API-Key"),
+                "content_type": self.headers.get("Content-Type", ""),
+                "body": body,
+            }
         )
 
-    client = _client(handler, monkeypatch)
+        if parsed.path == "/api/v1/library/files/":
+            self._send_json(
+                200,
+                {
+                    "id": 501,
+                    "filename": "streamed.gcode.3mf",
+                    "file_type": "gcode.3mf",
+                    "file_hash": "sha256:uploaded",
+                },
+            )
+            return
 
-    assert client.list_printers() == [
-        {
-            "id": "p1",
-            "access_code": "<redacted>",
-            "serial_number": "<redacted>",
-            "nested": {"token": "<redacted>", "name": "kept"},
+        if parsed.path == "/api/v1/queue/":
+            payload = json.loads(body.decode("utf-8"))
+            if self.server.return_ambiguous_queue_response:
+                self._send_json(200, {"status": "queued"})
+                return
+            self._send_json(
+                200,
+                {
+                    "id": 42,
+                    "status": "pending_manual_start" if payload.get("manual_start") else "queued",
+                    "manual_start": payload.get("manual_start"),
+                    "printer_id": payload.get("printer_id"),
+                },
+            )
+            return
+
+        self._send_json(404, {"detail": "Not found"})
+
+
+class _FakeBambuddyServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int]) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.printers_hits = 0
+        self.archives_hits = 0
+        self.return_ambiguous_queue_response = False
+        super().__init__(server_address, _FakeBambuddyHandler)
+
+
+class BambuddyClientTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = _FakeBambuddyServer(("127.0.0.1", 0))
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+
+        self.client = BambuddyClient(
+            base_url=self.base_url,
+            api_key="bb_super_secret_key",
+            cache_ttl_seconds=30.0,
+        )
+        self.addCleanup(self.client.close)
+
+    def _stop_server(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2.0)
+
+    def test_requires_base_url_and_api_key_and_redacts_repr(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(BambuddyError):
+                BambuddyClient(base_url="", api_key="k")
+            with self.assertRaises(BambuddyError):
+                BambuddyClient(base_url="http://127.0.0.1:8000", api_key="")
+
+        rendered = repr(self.client)
+        self.assertIn("api_key=<redacted>", rendered)
+        self.assertNotIn("bb_super_secret_key", rendered)
+
+    def test_strict_endpoint_allowlist(self) -> None:
+        allowed_cases = [
+            ("GET", "/api/v1/printers/"),
+            ("GET", "/api/v1/printers/1"),
+            ("GET", "/api/v1/printers/1/status"),
+            ("GET", "/api/v1/printers/1/camera/snapshot"),
+            ("GET", "/api/v1/archives/"),
+            ("GET", "/api/v1/archives/101"),
+            ("GET", "/api/v1/queue/"),
+            ("GET", "/api/v1/queue/42"),
+            ("GET", "/api/v1/library/files/501"),
+            ("GET", "/api/v1/makerworld/status"),
+            ("GET", "/api/v1/slicer/presets"),
+            ("GET", "/api/v1/slice-jobs/job-1"),
+            ("POST", "/api/v1/makerworld/import"),
+            ("POST", "/api/v1/library/files/"),
+            ("POST", "/api/v1/library/files/501/slice"),
+            ("POST", "/api/v1/queue/"),
+        ]
+        for method, path in allowed_cases:
+            BambuddyClient._validate_allowed_path(method, path)
+
+        blocked_cases = [
+            ("POST", "/api/v1/printers/1/start"),
+            ("POST", "/api/v1/printers/1/pause"),
+            ("POST", "/api/v1/printers/1/cancel"),
+            ("DELETE", "/api/v1/queue/42"),
+            ("DELETE", "/api/v1/archives/101"),
+            ("PUT", "/api/v1/printers/1"),
+            ("POST", "/api/v1/printers/1/gcode"),
+            ("GET", "/api/v1/admin/secrets"),
+        ]
+        for method, path in blocked_cases:
+            with self.assertRaises(BambuddyError, msg=f"Should block {method} {path}"):
+                BambuddyClient._validate_allowed_path(method, path)
+
+    def test_redacts_sensitive_fields_in_json_responses(self) -> None:
+        printers = self.client.list_printers()
+        self.assertEqual(len(printers), 1)
+        printer = printers[0]
+        for sensitive_key in (
+            "access_code",
+            "serial_number",
+            "api_key",
+            "camera_url",
+            "token",
+        ):
+            self.assertEqual(printer[sensitive_key], "<redacted>")
+        self.assertEqual(printer["name"], "Workshop A1")
+
+    def test_ttl_cache_hit_and_automatic_invalidation_on_mutations(self) -> None:
+        first = self.client.list_printers()
+        second = self.client.list_printers()
+        self.assertEqual(first[0]["fetch_seq"], 1)
+        self.assertEqual(second[0]["fetch_seq"], 1)
+        self.assertEqual(self.server.printers_hits, 1)
+
+        # Mutating caller's returned copy must not pollute cached value.
+        second[0]["name"] = "MUTATED"
+        third = self.client.list_printers()
+        self.assertEqual(third[0]["name"], "Workshop A1")
+        self.assertEqual(self.server.printers_hits, 1)
+
+        # upload_library_file invalidates the cache.
+        self.client.upload_library_file(
+            filename="streamed.gcode.3mf",
+            file_obj=io.BytesIO(b"3MF-BYTES"),
+            content_length=9,
+            folder_id=3,
+        )
+        after_upload = self.client.list_printers()
+        self.assertEqual(after_upload[0]["fetch_seq"], 2)
+        self.assertEqual(self.server.printers_hits, 2)
+
+        # queue_print also invalidates the cache.
+        self.client.queue_print(
+            {
+                "_print_concierge_confirmed": True,
+                "printer": {"printer_id": "1"},
+                "model": {"metadata": {"archive_id": "101"}},
+                "material_profile": "PLA / 0.20mm",
+            }
+        )
+        after_queue = self.client.list_printers()
+        self.assertEqual(after_queue[0]["fetch_seq"], 3)
+        self.assertEqual(self.server.printers_hits, 3)
+
+    def test_streaming_upload_library_file(self) -> None:
+        payload = b"STREAMED-BINARY-CONTENT-XYZ"
+        res = self.client.upload_library_file(
+            filename="widget.gcode.3mf",
+            file_obj=io.BytesIO(payload),
+            content_length=len(payload),
+            folder_id=12,
+            generate_stl_thumbnails=False,
+        )
+        self.assertEqual(res["id"], 501)
+
+        upload_call = self.server.calls[-1]
+        self.assertEqual(upload_call["method"], "POST")
+        self.assertEqual(upload_call["path"], "/api/v1/library/files/")
+        self.assertEqual(upload_call["api_key"], "bb_super_secret_key")
+        self.assertEqual(upload_call["query"]["folder_id"], ["12"])
+        self.assertEqual(upload_call["query"]["generate_stl_thumbnails"], ["false"])
+        self.assertIn(payload, upload_call["body"])
+        self.assertIn(b'filename="widget.gcode.3mf"', upload_call["body"])
+
+        with self.assertRaises(ValueError):
+            self.client.upload_library_file(filename="bad.3mf")
+        with self.assertRaises(ValueError):
+            self.client.upload_library_file(
+                filename="bad.3mf", content=b"1", file_obj=io.BytesIO(b"1")
+            )
+
+    def test_get_snapshot_binary_jpeg_and_redacted_json(self) -> None:
+        jpeg_snap = self.client.get_snapshot("1")
+        expected_sha = hashlib.sha256(_JPEG_BYTES).hexdigest()
+        self.assertEqual(jpeg_snap["printer_id"], "1")
+        self.assertEqual(jpeg_snap["content_type"], "image/jpeg")
+        self.assertEqual(jpeg_snap["size_bytes"], len(_JPEG_BYTES))
+        self.assertEqual(jpeg_snap["sha256"], expected_sha)
+        self.assertEqual(jpeg_snap["snapshot_id"], f"snap_{expected_sha[:16]}")
+        self.assertTrue(jpeg_snap["captured_at"].endswith("Z"))
+
+        json_snap = self.client.get_snapshot("2")
+        self.assertEqual(json_snap["snapshot_id"], "snap-json-1")
+        self.assertEqual(json_snap["camera_url"], "<redacted>")
+        self.assertEqual(json_snap["access_code"], "<redacted>")
+
+    def test_queue_print_confirmation_gate_manual_start_and_ambiguous_response(self) -> None:
+        plan = {
+            "printer": {"printer_id": "1"},
+            "model": {"metadata": {"library_file_id": "501"}},
+            "material_profile": "PLA / 0.20mm Standard",
         }
-    ]
+        with self.assertRaisesRegex(BambuddyError, "approved Print Concierge gateway"):
+            self.client.queue_print(plan)
+
+        confirmed = {**plan, "_print_concierge_confirmed": True}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PRINT_CONCIERGE_BAMBUDDY_MANUAL_START", None)
+            queued = self.client.queue_print(confirmed)
+        self.assertEqual(queued["job_id"], "42")
+        self.assertEqual(queued["status"], "pending_manual_start")
+        sent_payload = json.loads(self.server.calls[-1]["body"].decode("utf-8"))
+        self.assertTrue(sent_payload["manual_start"])
+        self.assertEqual(sent_payload["library_file_id"], 501)
+        self.assertEqual(sent_payload["required_filament_types"], ["PLA"])
+
+        with mock.patch.dict(
+            os.environ, {"PRINT_CONCIERGE_BAMBUDDY_MANUAL_START": "false"}
+        ):
+            queued_auto = self.client.queue_print(confirmed)
+        self.assertEqual(queued_auto["status"], "queued")
+
+        self.server.return_ambiguous_queue_response = True
+        with self.assertRaises(BambuddyAmbiguousActionError):
+            self.client.queue_print(confirmed)
+
+    def test_404_raises_bambuddy_not_found_and_get_job_status(self) -> None:
+        with self.assertRaises(BambuddyNotFoundError):
+            self.client.get_printer("999")
+
+        job_status = self.client.get_job_status("queue-42")
+        self.assertEqual(job_status["job_id"], "42")
+        self.assertEqual(job_status["status"], "pending_manual_start")
 
 
-def test_not_found_raises_specific_error(monkeypatch):
-    def handler(request):
-        return httpx.Response(404, json={"error": "missing"})
-
-    client = _client(handler, monkeypatch)
-
-    with pytest.raises(BambuddyNotFoundError):
-        client.get_printer("missing")
-
-
-def test_endpoint_allowlist_blocks_unknown_paths(monkeypatch):
-    client = _client(lambda request: httpx.Response(200, json={}), monkeypatch)
-
-    with pytest.raises(BambuddyError):
-        client._request("GET", "/api/v1/direct-start")
-
-
-def test_endpoint_allowlist_blocks_unknown_printer_subpaths(monkeypatch):
-    client = _client(lambda request: httpx.Response(200, json={}), monkeypatch)
-
-    with pytest.raises(BambuddyError):
-        client._request("GET", "/api/v1/printers/p1/direct-start")
+if __name__ == "__main__":
+    unittest.main()

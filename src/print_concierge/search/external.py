@@ -5,11 +5,11 @@ import os
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Mapping, Sequence
-from urllib.parse import parse_qsl, quote_plus, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote_plus, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
-import httpx
-
+from print_concierge.http import HttpResponse, HttpStatusError, PooledHttpClient
 from print_concierge.search.base import ModelSearchResult, SearchProvider, normalize_result
+from print_concierge.search.printables import PRINTABLES_GRAPHQL_URL, PrintablesGraphQLProvider
 
 MODEL_SITE_DOMAINS = {
     "makerworld": "makerworld.com",
@@ -17,6 +17,8 @@ MODEL_SITE_DOMAINS = {
     "thingiverse": "thingiverse.com",
     "thangs": "thangs.com",
 }
+
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 class HttpJsonSearchProvider(SearchProvider):
@@ -26,19 +28,31 @@ class HttpJsonSearchProvider(SearchProvider):
         provider_name: str,
         search_url_template: str,
         result_path: str = "results",
-        http_client: httpx.Client | None = None,
+        http_client: PooledHttpClient | None = None,
         timeout: float = 10.0,
     ) -> None:
         self.provider_name = provider_name
         self._search_url_template = search_url_template
         self._result_path = result_path
-        self._client = http_client or httpx.Client(timeout=timeout)
+        self._timeout = float(timeout)
+        self._owns_client = http_client is None
+        self._client = http_client or PooledHttpClient(timeout=self._timeout)
+
+    def __enter__(self) -> "HttpJsonSearchProvider":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
 
     def search(self, query: str, **kwargs: Any) -> Sequence[ModelSearchResult]:
         limit = kwargs.get("limit")
         url = self._search_url(query=query, limit=limit)
-        response = self._client.get(url)
-        response.raise_for_status()
+        response = self._client.get(url, timeout=self._timeout)
+        _raise_for_status(response, url)
         records = self._records(response.json())
         if limit is not None:
             records = records[: int(limit)]
@@ -91,7 +105,7 @@ class ConfiguredExternalSearchProvider(HttpJsonSearchProvider):
         self,
         config: Mapping[str, Any],
         *,
-        http_client: httpx.Client | None = None,
+        http_client: PooledHttpClient | None = None,
     ) -> None:
         provider_name = str(config.get("name") or config.get("provider") or "external")
         search_url_template = str(
@@ -115,16 +129,24 @@ class PublicModelSiteSearchProvider(SearchProvider):
         *,
         sites: Sequence[str] = ("makerworld", "printables", "thingiverse", "thangs"),
         search_url_template: str = "https://duckduckgo.com/html/?q={query}",
-        http_client: httpx.Client | None = None,
+        http_client: PooledHttpClient | None = None,
         timeout: float = 10.0,
     ) -> None:
         self._sites = tuple(sites)
         self._search_url_template = search_url_template
-        self._client = http_client or httpx.Client(
-            timeout=timeout,
-            headers={"User-Agent": "print-concierge/0.1 (+https://github.com/)"},
-            follow_redirects=True,
-        )
+        self._timeout = float(timeout)
+        self._owns_client = http_client is None
+        self._client = http_client or PooledHttpClient(timeout=self._timeout)
+
+    def __enter__(self) -> "PublicModelSiteSearchProvider":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
 
     def search(self, query: str, **kwargs: Any) -> Sequence[ModelSearchResult]:
         limit = int(kwargs.get("limit") or 5)
@@ -133,10 +155,11 @@ class PublicModelSiteSearchProvider(SearchProvider):
         for site in self._sites:
             domain = MODEL_SITE_DOMAINS.get(site, site)
             search_query = f'site:{domain} "{query}"'
-            response = self._client.get(
-                self._search_url_template.format(query=quote_plus(search_query))
+            url = self._search_url_template.format(query=quote_plus(search_query))
+            response, final_url = _get_following_redirects(
+                self._client, url, timeout=self._timeout
             )
-            response.raise_for_status()
+            _raise_for_status(response, final_url)
             parsed = _SearchResultParser().parse(response.text)
             for item in parsed:
                 source = _clean_search_url(item["url"])
@@ -172,26 +195,36 @@ class ThreeDSearchProvider(SearchProvider):
         self,
         *,
         search_url_template: str = "https://3dsearch.net/?q={query}&lang=en",
-        http_client: httpx.Client | None = None,
+        http_client: PooledHttpClient | None = None,
         timeout: float = 10.0,
     ) -> None:
         self._search_url_template = search_url_template
-        self._client = http_client or httpx.Client(
-            timeout=timeout,
-            headers={"User-Agent": "print-concierge/0.1 (+https://github.com/)"},
-            follow_redirects=True,
-        )
+        self._timeout = float(timeout)
+        self._owns_client = http_client is None
+        self._client = http_client or PooledHttpClient(timeout=self._timeout)
+
+    def __enter__(self) -> "ThreeDSearchProvider":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
 
     def search(self, query: str, **kwargs: Any) -> Sequence[ModelSearchResult]:
         limit = int(kwargs.get("limit") or 5)
         url = self._search_url_template.format(query=quote_plus(query))
-        response = self._client.get(url)
-        response.raise_for_status()
+        response, final_url = _get_following_redirects(
+            self._client, url, timeout=self._timeout
+        )
+        _raise_for_status(response, final_url)
         parsed = _ThreeDSearchParser().parse(response.text)
         results: list[ModelSearchResult] = []
         seen: set[str] = set()
         for item in parsed:
-            source = _absolute_url(url, item["href"])
+            source = _absolute_url(final_url, item["href"])
             if not source or source in seen:
                 continue
             seen.add(source)
@@ -223,9 +256,9 @@ class ThreeDSearchProvider(SearchProvider):
 def configured_external_providers(
     environ: Mapping[str, str] | None = None,
     *,
-    http_client: httpx.Client | None = None,
+    http_client: PooledHttpClient | None = None,
 ) -> list[SearchProvider]:
-    env = environ or os.environ
+    env = environ if environ is not None else os.environ
     providers: list[SearchProvider] = []
     makerworld_url = env.get("PRINT_CONCIERGE_MAKERWORLD_SEARCH_URL")
     if makerworld_url:
@@ -247,13 +280,15 @@ def configured_external_providers(
 def default_public_search_provider(
     environ: Mapping[str, str] | None = None,
     *,
-    http_client: httpx.Client | None = None,
-) -> PublicModelSiteSearchProvider | None:
-    env = environ or os.environ
-    enabled = env.get("PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED", "true").lower()
+    http_client: PooledHttpClient | None = None,
+) -> SearchProvider | None:
+    env = environ if environ is not None else os.environ
+    enabled = env.get("PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED", "true").strip().lower()
     if enabled in {"0", "false", "no", "off"}:
         return None
-    backend = env.get("PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_BACKEND", "3dsearch").lower()
+    backend = (
+        env.get("PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_BACKEND", "printables").strip().lower()
+    )
     if backend in {"3dsearch", "3dsearch.net"}:
         return ThreeDSearchProvider(
             search_url_template=env.get(
@@ -262,22 +297,59 @@ def default_public_search_provider(
             ),
             http_client=http_client,
         )
-    sites = tuple(
-        site.strip()
-        for site in env.get(
-            "PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_SITES",
-            "makerworld,printables,thingiverse,thangs",
-        ).split(",")
-        if site.strip()
-    )
-    return PublicModelSiteSearchProvider(
-        sites=sites,
-        search_url_template=env.get(
-            "PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_URL",
-            "https://duckduckgo.com/html/?q={query}",
+    if backend in {"site-search", "site_search", "duckduckgo"}:
+        sites = tuple(
+            site.strip()
+            for site in env.get(
+                "PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_SITES",
+                "makerworld,printables,thingiverse,thangs",
+            ).split(",")
+            if site.strip()
+        )
+        return PublicModelSiteSearchProvider(
+            sites=sites,
+            search_url_template=env.get(
+                "PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_URL",
+                "https://duckduckgo.com/html/?q={query}",
+            ),
+            http_client=http_client,
+        )
+    return PrintablesGraphQLProvider(
+        endpoint_url=env.get(
+            "PRINT_CONCIERGE_PRINTABLES_GRAPHQL_URL",
+            PRINTABLES_GRAPHQL_URL,
         ),
         http_client=http_client,
     )
+
+
+def _get_following_redirects(
+    client: PooledHttpClient,
+    url: str,
+    *,
+    timeout: float,
+    max_redirects: int = 5,
+) -> tuple[HttpResponse, str]:
+    current_url = url
+    for _ in range(max_redirects + 1):
+        response = client.get(current_url, timeout=timeout)
+        if response.status in _REDIRECT_STATUSES:
+            location = response.header("location")
+            if location:
+                current_url = urljoin(current_url, location)
+                continue
+        return response, current_url
+    return response, current_url
+
+
+def _raise_for_status(response: HttpResponse, url: str) -> None:
+    if response.status >= 400:
+        raise HttpStatusError(
+            f"HTTP {response.status} from {url}",
+            status=response.status,
+            url=url,
+            body=response.body[:4096],
+        )
 
 
 def _external_provider_configs(env: Mapping[str, str]) -> list[Mapping[str, Any]]:

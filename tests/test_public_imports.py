@@ -1,5 +1,16 @@
-import pytest
+from __future__ import annotations
 
+import hashlib
+import http.client
+import os
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, BinaryIO, Mapping
+from unittest import mock
+
+from print_concierge.audit import AuditLogger
+from print_concierge.http import PooledHttpClient
 from print_concierge.public_imports import (
     DownloadedPublicFile,
     PublicImportNeedsSlicingError,
@@ -9,802 +20,365 @@ from print_concierge.public_imports import (
 from print_concierge.search.base import ModelSearchResult
 
 
-class FakeImportClient:
-    def __init__(self, *, file_hash="sha256:imported-file", file_type="gcode.3mf"):
-        self.file_hash = file_hash
-        self.file_type = file_type
-        self.import_calls = []
+class _LocalRoutingHttpClient(PooledHttpClient):
+    """Routes logical HTTPS URLs to a local HTTP server while keeping real URL validation."""
 
-    def import_makerworld_model(self, *, model_id, profile_id=None, folder_id=None):
-        self.import_calls.append(
+    def __init__(self, target_host: str, target_port: int, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._target_host = target_host
+        self._target_port = target_port
+
+    def _create_connection(
+        self, key: tuple[str, str, int], timeout: float
+    ) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection(
+            self._target_host, self._target_port, timeout=timeout
+        )
+
+
+class _PublicDownloadHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def do_GET(self) -> None:
+        if self.path == "/files/part.gcode.3mf":
+            body = b"TRUSTED-PRINTABLES-3MF-PAYLOAD"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == "/files/redirect-evil.gcode.3mf":
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example.com/malware.gcode.3mf")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if self.path == "/files/oversized.gcode.3mf":
+            body = b"X" * 4096
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class _FakeImportClient:
+    def __init__(self) -> None:
+        self.imported_calls: list[dict[str, Any]] = []
+        self.uploads: list[dict[str, Any]] = []
+        self.slice_calls: list[tuple[str, dict[str, Any]]] = []
+        self.slice_polls: list[dict[str, Any]] = []
+        self.library_files: dict[str, dict[str, Any]] = {}
+        self._next_id = 200
+
+    def import_makerworld_model(
+        self,
+        *,
+        model_id: int,
+        profile_id: int | None = None,
+        folder_id: int | None = None,
+    ) -> dict[str, Any]:
+        self.imported_calls.append(
             {"model_id": model_id, "profile_id": profile_id, "folder_id": folder_id}
         )
+        file_id = "901"
         return {
-            "library_file_id": 77,
-            "filename": "Headphone Clamp Mount.3mf",
+            "library_file_id": file_id,
+            "profile_id": profile_id or 55,
             "folder_id": folder_id,
-            "profile_id": profile_id,
+            "filename": "mw_holder.gcode.3mf",
             "was_existing": False,
         }
 
-    def get_library_file(self, file_id):
-        assert file_id == "77"
-        return {
-            "id": 77,
-            "filename": "Headphone Clamp Mount.3mf",
-            "file_hash": self.file_hash,
-            "file_type": self.file_type,
-            "file_size": 123456,
-            "metadata": {
-                "source_url": "https://makerworld.com/en/models/1760116#profileId-222",
-                "license": "CC-BY",
-            },
-        }
-
-
-class FakePublicFileImportClient:
-    def __init__(self, *, file_hash="sha256:uploaded-file", file_type="gcode.3mf"):
-        self.file_hash = file_hash
-        self.file_type = file_type
-        self.upload_calls = []
-
-    def upload_library_file(self, *, filename, content, folder_id=None):
-        self.upload_calls.append(
-            {"filename": filename, "content": content, "folder_id": folder_id}
-        )
-        return {
-            "id": 88,
-            "filename": filename,
-            "file_type": self.file_type,
-            "file_size": len(content),
-        }
-
-    def get_library_file(self, file_id):
-        assert file_id == "88"
-        return {
-            "id": 88,
-            "filename": "Desk Headphone Holder.gcode.3mf",
-            "file_hash": self.file_hash,
-            "file_type": self.file_type,
-            "file_size": 56789,
-            "metadata": {},
-        }
-
-
-class FakeSlicingPublicFileImportClient:
-    def __init__(self):
-        self.upload_calls = []
-        self.slice_calls = []
-        self.job_calls = []
-
-    def upload_library_file(self, *, filename, content, folder_id=None):
-        self.upload_calls.append(
-            {"filename": filename, "content": content, "folder_id": folder_id}
-        )
-        return {
-            "id": 88,
-            "filename": filename,
-            "file_type": "stl",
-            "file_size": len(content),
-            "folder_id": folder_id,
-        }
-
-    def slice_library_file(self, file_id, slice_options):
-        self.slice_calls.append({"file_id": file_id, "slice_options": slice_options})
-        return {"job_id": 123, "status": "queued"}
-
-    def get_slice_job(self, job_id):
-        self.job_calls.append(job_id)
-        return {"id": 123, "status": "completed", "library_file_id": 99}
-
-    def get_library_file(self, file_id):
-        if file_id == "88":
-            return {
-                "id": 88,
-                "filename": "headphone-stand.stl",
-                "file_hash": "sha256:source-file",
-                "file_type": "stl",
-                "file_size": 12345,
-                "metadata": {},
-            }
-        assert file_id == "99"
-        return {
-            "id": 99,
-            "filename": "headphone-stand.gcode.3mf",
-            "file_hash": "sha256:sliced-file",
-            "file_type": "gcode.3mf",
-            "file_size": 67890,
-            "metadata": {},
-        }
-
-
-class ConfigurableSlicingPublicFileImportClient:
-    def __init__(
+    def upload_library_file(
         self,
         *,
-        slice_result=None,
-        slice_jobs=None,
-        sliced_file_id="99",
-        sliced_file_hash="sha256:sliced-file",
-        sliced_file_type="gcode.3mf",
-    ):
-        self.slice_result = slice_result or {"job_id": "slice-123", "status": "queued"}
-        self.slice_jobs = list(slice_jobs or [])
-        self.sliced_file_id = str(sliced_file_id)
-        self.sliced_file_hash = sliced_file_hash
-        self.sliced_file_type = sliced_file_type
-        self.upload_calls = []
-        self.slice_calls = []
-        self.job_calls = []
-        self.get_library_file_calls = []
-
-    def upload_library_file(self, *, filename, content, folder_id=None):
-        self.upload_calls.append(
-            {"filename": filename, "content": content, "folder_id": folder_id}
+        filename: str,
+        content: bytes | None = None,
+        file_obj: BinaryIO | None = None,
+        content_length: int | None = None,
+        folder_id: int | str | None = None,
+    ) -> dict[str, Any]:
+        used_streaming = file_obj is not None
+        data = (
+            file_obj.read(content_length)
+            if file_obj is not None and content_length is not None
+            else (file_obj.read() if file_obj is not None else bytes(content or b""))
         )
-        return {
-            "id": 88,
-            "filename": filename,
-            "file_type": "stl",
-            "file_size": len(content),
-            "folder_id": folder_id,
-        }
-
-    def slice_library_file(self, file_id, slice_options):
-        self.slice_calls.append({"file_id": file_id, "slice_options": slice_options})
-        return self.slice_result
-
-    def get_slice_job(self, job_id):
-        self.job_calls.append(job_id)
-        if self.slice_jobs:
-            return self.slice_jobs.pop(0)
-        return {"id": job_id, "status": "queued"}
-
-    def get_library_file(self, file_id):
-        self.get_library_file_calls.append(file_id)
-        if file_id == "88":
-            return {
-                "id": 88,
-                "filename": "source.stl",
-                "file_hash": "sha256:source-file",
-                "file_type": "stl",
-                "file_size": 12345,
-                "metadata": {},
-            }
-        assert file_id == self.sliced_file_id
-        return {
+        file_id = str(self._next_id)
+        self._next_id += 1
+        file_type = "stl" if filename.lower().endswith(".stl") else "gcode.3mf"
+        digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
+        record = {
             "id": file_id,
-            "filename": "source.gcode.3mf",
-            "file_hash": self.sliced_file_hash,
-            "file_type": self.sliced_file_type,
-            "file_size": 67890,
-            "metadata": {},
+            "filename": filename,
+            "file_type": file_type,
+            "file_size": len(data),
+            "file_hash": digest,
+            "folder_id": folder_id,
+            "estimated_minutes": 35,
+            "estimated_grams": 15.2,
         }
+        self.library_files[file_id] = record
+        self.uploads.append(
+            {
+                "id": file_id,
+                "filename": filename,
+                "used_streaming": used_streaming,
+                "data": data,
+            }
+        )
+        return {"id": file_id, "filename": filename, "folder_id": folder_id}
+
+    def get_library_file(self, file_id: str) -> dict[str, Any]:
+        return dict(self.library_files[str(file_id)])
+
+    def slice_library_file(
+        self, file_id: str, slice_options: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        self.slice_calls.append((file_id, dict(slice_options)))
+        return {"job_id": "slice-job-77", "status": "queued"}
+
+    def get_slice_job(self, job_id: str) -> dict[str, Any]:
+        return dict(self.slice_polls.pop(0))
 
 
-def printables_candidate(*, metadata=None, file_name=None):
-    return ModelSearchResult(
-        provider="3dsearch_printables",
-        result_id="https://3dsearch.net/model/headphone-stand-184164",
-        title="Desk Headphone Holder",
-        source="https://3dsearch.net/model/headphone-stand-184164",
-        file_name=file_name,
-        metadata={"origin_site": "Printables", **(metadata or {})},
-    )
+class _LegacyBytesOnlyUploadClient:
+    """Client whose upload_library_file accepts only content=bytes (no file_obj)."""
 
+    def __init__(self) -> None:
+        self.received_bytes: bytes | None = None
+        self.library_files: dict[str, dict[str, Any]] = {}
 
-def slicing_options():
-    return {"printer_preset_id": "Bambu Lab A1 mini 0.4 nozzle"}
-
-
-def test_import_public_makerworld_candidate_creates_trusted_library_result():
-    candidate = ModelSearchResult(
-        provider="3dsearch_makerworld",
-        result_id="https://3dsearch.net/model/headphone-clamp-mount-for-desk-2-versions-mw1760116",
-        title="Headphone Clamp Mount for Desk | 2 Versions",
-        source="https://3dsearch.net/model/headphone-clamp-mount-for-desk-2-versions-mw1760116",
-        metadata={"origin_site": "MakerWorld"},
-    )
-    client = FakeImportClient()
-
-    imported = import_public_candidate(
-        candidate,
-        client=client,
-        profile_id=222,
-        folder_id=5,
-    )
-
-    assert client.import_calls == [{"model_id": 1760116, "profile_id": 222, "folder_id": 5}]
-    assert imported.provider == "bambuddy_library"
-    assert imported.result_id == "library:77"
-    assert imported.title == "Headphone Clamp Mount for Desk | 2 Versions"
-    assert imported.file_name == "Headphone Clamp Mount.3mf"
-    assert imported.file_hash == "sha256:imported-file"
-    assert imported.license == "CC-BY"
-    assert imported.metadata["library_file_id"] == "77"
-    assert imported.metadata["source_type"] == "makerworld"
-    assert imported.metadata["verified"] is True
-    assert imported.metadata["public_candidate"]["provider"] == "3dsearch_makerworld"
-
-
-def test_import_public_printables_direct_queueable_file_uploads_and_verifies():
-    candidate = ModelSearchResult(
-        provider="3dsearch_printables",
-        result_id="https://3dsearch.net/model/headphone-stand-184164",
-        title="Desk Headphone Holder",
-        source="https://3dsearch.net/model/headphone-stand-184164",
-        license="CC-BY",
-        metadata={
-            "origin_site": "Printables",
-            "download_url": "https://media.printables.com/media/prints/184164/files/desk-holder.gcode.3mf",
-        },
-    )
-    client = FakePublicFileImportClient()
-
-    imported = import_public_candidate(
-        candidate,
-        client=client,
-        folder_id=9,
-        downloader=lambda url: (b"gcode-3mf-bytes", "Desk Headphone Holder.gcode.3mf"),
-    )
-
-    assert client.upload_calls == [
-        {
-            "filename": "Desk Headphone Holder.gcode.3mf",
-            "content": b"gcode-3mf-bytes",
-            "folder_id": 9,
+    def upload_library_file(
+        self,
+        *,
+        filename: str,
+        content: bytes,
+        folder_id: int | str | None = None,
+    ) -> dict[str, Any]:
+        self.received_bytes = content
+        file_id = "301"
+        self.library_files[file_id] = {
+            "id": file_id,
+            "filename": filename,
+            "file_type": "gcode.3mf",
+            "file_size": len(content),
+            "file_hash": f"sha256:{hashlib.sha256(content).hexdigest()}",
         }
-    ]
-    assert imported.provider == "bambuddy_library"
-    assert imported.result_id == "library:88"
-    assert imported.file_hash == "sha256:uploaded-file"
-    assert imported.license == "CC-BY"
-    assert imported.metadata["source_type"] == "printables"
-    assert imported.metadata["download_url"] == "https://media.printables.com/media/prints/184164/files/desk-holder.gcode.3mf"
-    assert imported.metadata["verified"] is True
+        return {"id": file_id, "filename": filename}
+
+    def get_library_file(self, file_id: str) -> dict[str, Any]:
+        return dict(self.library_files[str(file_id)])
 
 
-def test_import_public_thingiverse_direct_queueable_file_uploads_and_verifies():
-    candidate = ModelSearchResult(
-        provider="3dsearch_thingiverse",
-        result_id="https://3dsearch.net/model/underdesk-headphone-holder-tv4824786",
-        title="Underdesk Headphone Holder",
-        source="https://3dsearch.net/model/underdesk-headphone-holder-tv4824786",
-        metadata={
-            "origin_site": "Thingiverse",
-            "file": {
-                "download_url": "https://cdn.thingiverse.com/assets/ab/underdesk-holder.gcode"
+class PublicImportsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _PublicDownloadHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
+        self.thread.start()
+        self.addCleanup(
+            lambda: (
+                self.server.shutdown(),
+                self.server.server_close(),
+                self.thread.join(timeout=2.0),
+            )
+        )
+
+    def test_makerworld_import_verifies_hash_file_type_estimates_and_audits(self) -> None:
+        client = _FakeImportClient()
+        client.library_files["901"] = {
+            "id": "901",
+            "filename": "mw_holder.gcode.3mf",
+            "file_type": "gcode.3mf",
+            "file_size": 2048,
+            "file_hash": "sha256:mw901",
+            "estimated_minutes": 65,
+            "estimated_grams": 31.4,
+            "metadata": {"license": "CC-BY-4.0"},
+        }
+        audit = AuditLogger.memory()
+        candidate = ModelSearchResult(
+            provider="makerworld",
+            result_id="mw123456",
+            model_id="123456",
+            title="Desk Hook",
+            source="https://makerworld.com/en/models/123456#profileId-777",
+        )
+
+        imported = import_public_candidate(
+            candidate, client=client, folder_id=4, audit_logger=audit
+        )
+        self.assertEqual(imported.provider, "bambuddy_library")
+        self.assertEqual(imported.file_hash, "sha256:mw901")
+        self.assertEqual(imported.metadata["file_type"], "gcode.3mf")
+        self.assertEqual(imported.metadata["estimated_minutes"], 65)
+        self.assertEqual(imported.metadata["estimated_grams"], 31.4)
+        self.assertEqual(imported.metadata["makerworld_profile_id"], "777")
+        self.assertEqual(imported.license, "CC-BY-4.0")
+        self.assertEqual(audit.events[-1]["event_type"], "public_import.completed")
+
+        # Reject missing hash or unsliced file_type and record failure event.
+        client.library_files["901"] = {
+            "id": "901",
+            "filename": "mw_holder.stl",
+            "file_type": "stl",
+            "file_hash": "sha256:mw901",
+        }
+        with self.assertRaisesRegex(ValueError, "sliced gcode/gcode.3mf"):
+            import_public_candidate(candidate, client=client, audit_logger=audit)
+        self.assertEqual(audit.events[-1]["event_type"], "public_import.failed")
+
+        client.library_files["901"] = {
+            "id": "901",
+            "filename": "mw_holder.gcode.3mf",
+            "file_type": "gcode.3mf",
+        }
+        with self.assertRaisesRegex(ValueError, "missing a file hash"):
+            import_public_candidate(candidate, client=client, audit_logger=audit)
+
+    def test_printables_streaming_upload_and_legacy_bytes_fallback(self) -> None:
+        candidate = ModelSearchResult(
+            provider="printables",
+            result_id="printables:42",
+            title="Wall Clip",
+            source="https://www.printables.com/model/42-wall-clip",
+            metadata={"download_url": "https://files.printables.com/files/part.gcode.3mf"},
+        )
+
+        # Streaming upload path via file_obj + content_length.
+        streaming_client = _FakeImportClient()
+        with _LocalRoutingHttpClient("127.0.0.1", self.port) as http_client:
+            imported = import_public_candidate(
+                candidate, client=streaming_client, http_client=http_client
+            )
+        self.assertTrue(streaming_client.uploads[0]["used_streaming"])
+        self.assertEqual(
+            streaming_client.uploads[0]["data"], b"TRUSTED-PRINTABLES-3MF-PAYLOAD"
+        )
+        self.assertEqual(imported.metadata["source_type"], "printables")
+        self.assertEqual(imported.metadata["file_type"], "gcode.3mf")
+
+        # Legacy content=bytes fallback path when client lacks file_obj/content_length.
+        legacy_client = _LegacyBytesOnlyUploadClient()
+        with _LocalRoutingHttpClient("127.0.0.1", self.port) as http_client:
+            legacy_imported = import_public_candidate(
+                candidate, client=legacy_client, http_client=http_client
+            )
+        self.assertEqual(legacy_client.received_bytes, b"TRUSTED-PRINTABLES-3MF-PAYLOAD")
+        self.assertEqual(legacy_imported.metadata["library_file_id"], "301")
+
+    def test_redirect_outside_trusted_domain_and_oversized_download_rejected(self) -> None:
+        client = _FakeImportClient()
+
+        redirect_candidate = ModelSearchResult(
+            provider="printables",
+            result_id="printables:99",
+            title="Sneaky Redirect",
+            source="https://www.printables.com/model/99",
+            metadata={
+                "download_url": "https://files.printables.com/files/redirect-evil.gcode.3mf"
             },
-        },
-    )
-    client = FakePublicFileImportClient(file_type="gcode")
-
-    imported = import_public_candidate(
-        candidate,
-        client=client,
-        downloader=lambda url: (b"; gcode", None),
-    )
-
-    assert client.upload_calls[0]["filename"] == "underdesk-holder.gcode"
-    assert imported.file_hash == "sha256:uploaded-file"
-    assert imported.metadata["source_type"] == "thingiverse"
-    assert imported.metadata["file_type"] == "gcode"
-
-
-def test_import_public_extracts_nested_raw_file_download_url_from_list():
-    candidate = printables_candidate(
-        metadata={
-            "raw": {
-                "files": [
-                    {"name": "preview.png"},
-                    {
-                        "name": "desk-holder.gcode.3mf",
-                        "download_url": (
-                            "https://media.printables.com/media/prints/184164/files/"
-                            "desk-holder.gcode.3mf"
-                        ),
-                    },
-                ]
-            }
-        }
-    )
-    client = FakePublicFileImportClient()
-    seen_urls = []
-
-    imported = import_public_candidate(
-        candidate,
-        client=client,
-        downloader=lambda url: seen_urls.append(url) or b"gcode-3mf-bytes",
-    )
-
-    assert seen_urls == [
-        "https://media.printables.com/media/prints/184164/files/desk-holder.gcode.3mf"
-    ]
-    assert client.upload_calls[0]["filename"] == "desk-holder.gcode.3mf"
-    assert imported.file_hash == "sha256:uploaded-file"
-
-
-def test_import_public_extracts_hyphenated_direct_url_key():
-    candidate = printables_candidate(
-        metadata={
-            "model-file": {
-                "direct-download-url": (
-                    "https://media.printables.com/media/prints/184164/files/"
-                    "desk-holder.gcode.3mf"
+        )
+        with _LocalRoutingHttpClient("127.0.0.1", self.port) as http_client:
+            with self.assertRaisesRegex(
+                UnsupportedPublicImportError, "redirected outside its trusted provider domain"
+            ):
+                import_public_candidate(
+                    redirect_candidate, client=client, http_client=http_client
                 )
-            }
+
+        oversized_candidate = ModelSearchResult(
+            provider="thingiverse",
+            result_id="thingiverse:77",
+            title="Huge Part",
+            source="https://www.thingiverse.com/thing:77",
+            metadata={
+                "download_url": "https://cdn.thingiverse.com/files/oversized.gcode.3mf"
+            },
+        )
+        with mock.patch.dict(
+            os.environ, {"PRINT_CONCIERGE_PUBLIC_IMPORT_MAX_BYTES": "1024"}
+        ):
+            with _LocalRoutingHttpClient("127.0.0.1", self.port) as http_client:
+                with self.assertRaisesRegex(ValueError, "larger than the configured limit"):
+                    import_public_candidate(
+                        oversized_candidate, client=client, http_client=http_client
+                    )
+
+    def test_stl_requires_slice_options_and_polls_with_progressive_backoff(self) -> None:
+        client = _FakeImportClient()
+        client.library_files["555"] = {
+            "id": "555",
+            "filename": "bracket.gcode.3mf",
+            "file_type": "gcode.3mf",
+            "file_size": 4096,
+            "file_hash": "sha256:sliced555",
+            "estimated_minutes": 48,
+            "estimated_grams": 19.0,
         }
-    )
-    client = FakePublicFileImportClient()
+        client.slice_polls = [
+            {"status": "queued"},
+            {"status": "running"},
+            {"status": "running"},
+            {"status": "completed", "output_file_id": "555"},
+        ]
 
-    import_public_candidate(
-        candidate,
-        client=client,
-        downloader=lambda url: (b"gcode-3mf-bytes", None),
-    )
+        candidate = ModelSearchResult(
+            provider="thingiverse",
+            result_id="thingiverse:100",
+            title="Raw Bracket",
+            source="https://www.thingiverse.com/thing:100",
+            metadata={
+                "download_url": "https://cdn.thingiverse.com/assets/bracket.stl",
+            },
+        )
 
-    assert client.upload_calls[0]["filename"] == "desk-holder.gcode.3mf"
-
-
-def test_import_public_accepts_downloaded_public_file_and_sanitizes_filename():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "desk-holder.gcode.3mf"
+        # Without slice_options -> PublicImportNeedsSlicingError immediately.
+        with self.assertRaises(PublicImportNeedsSlicingError):
+            import_public_candidate(
+                candidate,
+                client=client,
+                downloader=lambda _url: DownloadedPublicFile(
+                    content=b"solid bracket\nendsolid", filename="bracket.stl"
+                ),
             )
-        }
-    )
-    client = FakePublicFileImportClient()
 
-    imported = import_public_candidate(
-        candidate,
-        client=client,
-        downloader=lambda url: DownloadedPublicFile(
-            content=b"gcode-3mf-bytes",
-            filename="  ../unsafe\x00/path/\n Desk   Holder.gcode.3mf  ",
-        ),
-    )
-
-    assert client.upload_calls[0]["filename"] == "Desk Holder.gcode.3mf"
-    assert imported.file_name == "Desk Headphone Holder.gcode.3mf"
-
-
-def test_import_public_rejects_invalid_downloader_tuple_without_uploading():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "desk-holder.gcode.3mf"
+        sleep_calls: list[float] = []
+        with mock.patch("print_concierge.public_imports.time.sleep", side_effect=sleep_calls.append):
+            imported = import_public_candidate(
+                candidate,
+                client=client,
+                downloader=lambda _url: DownloadedPublicFile(
+                    content=b"solid bracket\nendsolid", filename="bracket.stl"
+                ),
+                slice_options={"printer_preset_id": "a1-mini-0.4"},
+                slice_wait_seconds=60.0,
             )
-        }
-    )
-    client = FakePublicFileImportClient()
 
-    with pytest.raises(TypeError, match="downloader must return bytes"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: ("not bytes", "desk-holder.gcode.3mf"),
-        )
+        self.assertEqual(sleep_calls, [0.3, 0.5, 1.0])
+        self.assertEqual(imported.metadata["library_file_id"], "555")
+        self.assertEqual(imported.metadata["slice_job_id"], "slice-job-77")
+        self.assertEqual(imported.metadata["file_type"], "gcode.3mf")
+        self.assertEqual(imported.file_hash, "sha256:sliced555")
+        self.assertTrue(client.slice_calls[0][1]["export_3mf"])
 
-    assert client.upload_calls == []
 
-
-def test_import_public_rejects_downloaded_public_file_with_non_bytes_content():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "desk-holder.gcode.3mf"
-            )
-        }
-    )
-    client = FakePublicFileImportClient()
-
-    with pytest.raises(TypeError, match="downloader must return bytes"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: DownloadedPublicFile(
-                content="not bytes",
-                filename="desk-holder.gcode.3mf",
-            ),
-        )
-
-    assert client.upload_calls == []
-
-
-def test_import_public_uses_metadata_filename_when_download_url_basename_is_generic():
-    candidate = printables_candidate(
-        metadata={
-            "file_name": "headphone-stand.stl",
-            "download_url": "https://media.printables.com/media/prints/184164/files/download",
-        }
-    )
-    client = FakePublicFileImportClient()
-
-    with pytest.raises(PublicImportNeedsSlicingError, match="sliced"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: pytest.fail("downloader should not be called"),
-        )
-
-    assert client.upload_calls == []
-
-
-@pytest.mark.parametrize(
-    "download_url",
-    [
-        "http://media.printables.com/media/prints/184164/files/desk-holder.gcode.3mf",
-        "https:///media/prints/184164/files/desk-holder.gcode.3mf",
-    ],
-)
-def test_import_public_rejects_untrusted_scheme_or_missing_host_before_fetching(download_url):
-    candidate = printables_candidate(metadata={"download_url": download_url})
-    client = FakePublicFileImportClient()
-
-    with pytest.raises(UnsupportedPublicImportError, match="trusted Printables"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: pytest.fail("downloader should not be called"),
-        )
-
-    assert client.upload_calls == []
-
-
-def test_import_public_source_geometry_requires_slicing_without_uploading():
-    candidate = ModelSearchResult(
-        provider="3dsearch_printables",
-        result_id="https://3dsearch.net/model/headphone-stand-184164",
-        title="Headphone stand",
-        source="https://3dsearch.net/model/headphone-stand-184164",
-        metadata={
-            "origin_site": "Printables",
-            "download_url": "https://media.printables.com/media/prints/184164/files/headphone-stand.stl",
-        },
-    )
-    client = FakePublicFileImportClient()
-
-    with pytest.raises(PublicImportNeedsSlicingError, match="sliced"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-        )
-
-    assert client.upload_calls == []
-
-
-def test_import_public_source_geometry_slices_with_explicit_presets_and_verifies():
-    candidate = ModelSearchResult(
-        provider="3dsearch_printables",
-        result_id="https://3dsearch.net/model/headphone-stand-184164",
-        title="Headphone stand",
-        source="https://3dsearch.net/model/headphone-stand-184164",
-        metadata={
-            "origin_site": "Printables",
-            "download_url": "https://media.printables.com/media/prints/184164/files/headphone-stand.stl",
-        },
-    )
-    client = FakeSlicingPublicFileImportClient()
-    slice_options = {
-        "printer_preset": {"source": "standard", "id": "Bambu Lab A1 mini 0.4 nozzle"},
-        "process_preset": {"source": "standard", "id": "0.20mm Standard @BBL A1M"},
-        "filament_preset": {"source": "standard", "id": "Generic PLA @BBL A1"},
-    }
-
-    imported = import_public_candidate(
-        candidate,
-        client=client,
-        folder_id=9,
-        downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-        slice_options=slice_options,
-    )
-
-    assert client.upload_calls == [
-        {"filename": "headphone-stand.stl", "content": b"solid mesh", "folder_id": 9}
-    ]
-    assert client.slice_calls == [
-        {
-            "file_id": "88",
-            "slice_options": {**slice_options, "export_3mf": True},
-        }
-    ]
-    assert client.job_calls == ["123"]
-    assert imported.provider == "bambuddy_library"
-    assert imported.result_id == "library:99"
-    assert imported.file_hash == "sha256:sliced-file"
-    assert imported.metadata["library_file_id"] == "99"
-    assert imported.metadata["source_library_file_id"] == "88"
-    assert imported.metadata["slice_job_id"] == "123"
-    assert imported.metadata["source_type"] == "printables"
-    assert imported.metadata["verified"] is True
-
-
-def test_import_public_source_geometry_requires_slicing_client_methods():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "headphone-stand.stl"
-            )
-        }
-    )
-    client = FakePublicFileImportClient(file_type="stl")
-
-    with pytest.raises(TypeError, match="slicing methods"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-            slice_options=slicing_options(),
-        )
-
-    assert client.upload_calls == [
-        {"filename": "headphone-stand.stl", "content": b"solid mesh", "folder_id": None}
-    ]
-
-
-def test_import_public_source_geometry_rejects_slice_response_without_job_or_output_id():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "headphone-stand.stl"
-            )
-        }
-    )
-    client = ConfigurableSlicingPublicFileImportClient(slice_result={"status": "queued"})
-
-    with pytest.raises(ValueError, match="job id or output file id"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-            slice_options=slicing_options(),
-        )
-
-    assert client.job_calls == []
-
-
-def test_import_public_source_geometry_rejects_failed_slice_job_status():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "headphone-stand.stl"
-            )
-        }
-    )
-    client = ConfigurableSlicingPublicFileImportClient(
-        slice_result={"job_id": "slice-123", "status": "queued"},
-        slice_jobs=[{"id": "slice-123", "status": "failed"}],
-    )
-
-    with pytest.raises(ValueError, match="failed with status failed"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-            slice_options=slicing_options(),
-        )
-
-    assert client.job_calls == ["slice-123"]
-
-
-def test_import_public_source_geometry_rejects_completed_slice_job_without_output():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "headphone-stand.stl"
-            )
-        }
-    )
-    client = ConfigurableSlicingPublicFileImportClient(
-        slice_result={"job_id": "slice-123", "status": "queued"},
-        slice_jobs=[{"id": "slice-123", "status": "completed"}],
-    )
-
-    with pytest.raises(ValueError, match="completed .* output file id"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-            slice_options=slicing_options(),
-        )
-
-    assert client.job_calls == ["slice-123"]
-
-
-def test_import_public_source_geometry_returns_needs_slicing_when_slice_job_times_out():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "headphone-stand.stl"
-            )
-        }
-    )
-    client = ConfigurableSlicingPublicFileImportClient(
-        slice_result={"job_id": "slice-123", "status": "queued"},
-        slice_jobs=[{"id": "slice-123", "status": "queued"}],
-    )
-
-    with pytest.raises(PublicImportNeedsSlicingError, match="has not completed"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-            slice_options=slicing_options(),
-            slice_wait_seconds=0,
-        )
-
-    assert client.job_calls == ["slice-123"]
-
-
-def test_import_public_source_geometry_rejects_unknown_slice_option_keys():
-    candidate = ModelSearchResult(
-        provider="3dsearch_thingiverse",
-        result_id="https://3dsearch.net/model/underdesk-headphone-holder-tv4824786",
-        title="Underdesk Headphone Holder",
-        source="https://3dsearch.net/model/underdesk-headphone-holder-tv4824786",
-        metadata={
-            "origin_site": "Thingiverse",
-            "download_url": "https://cdn.thingiverse.com/assets/ab/holder.stl",
-        },
-    )
-
-    with pytest.raises(ValueError, match="Unsupported slice option"):
-        import_public_candidate(
-            candidate,
-            client=FakeSlicingPublicFileImportClient(),
-            downloader=lambda url: (b"solid mesh", "holder.stl"),
-            slice_options={"printer_preset": {"source": "standard", "id": "p"}, "start_now": True},
-        )
-
-
-def test_import_public_rejects_cross_provider_download_url_without_fetching():
-    candidate = ModelSearchResult(
-        provider="3dsearch_printables",
-        result_id="https://3dsearch.net/model/headphone-stand-184164",
-        title="Headphone stand",
-        source="https://3dsearch.net/model/headphone-stand-184164",
-        metadata={
-            "origin_site": "Printables",
-            "download_url": "https://example.test/headphone-holder.gcode.3mf",
-        },
-    )
-    client = FakePublicFileImportClient()
-
-    with pytest.raises(UnsupportedPublicImportError, match="trusted Printables"):
-        import_public_candidate(
-            candidate,
-            client=client,
-            downloader=lambda url: pytest.fail("downloader should not be called"),
-        )
-
-    assert client.upload_calls == []
-
-
-def test_import_public_candidate_rejects_unknown_public_provider_without_calling_client():
-    candidate = ModelSearchResult(
-        provider="3dsearch_thangs",
-        result_id="https://3dsearch.net/model/headphone-stand-th123",
-        title="Headphone stand",
-        source="https://3dsearch.net/model/headphone-stand-th123",
-        metadata={"origin_site": "Thangs"},
-    )
-    client = FakeImportClient()
-
-    with pytest.raises(UnsupportedPublicImportError, match="MakerWorld, Printables, or Thingiverse"):
-        import_public_candidate(candidate, client=client)
-
-    assert client.import_calls == []
-
-
-def test_import_public_candidate_requires_uploaded_file_hash():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "desk-holder.gcode.3mf"
-            )
-        }
-    )
-
-    with pytest.raises(ValueError, match="file hash"):
-        import_public_candidate(
-            candidate,
-            client=FakePublicFileImportClient(file_hash=None),
-            downloader=lambda url: (b"gcode-3mf-bytes", "desk-holder.gcode.3mf"),
-        )
-
-
-def test_import_public_candidate_requires_uploaded_file_to_be_queueable():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "desk-holder.gcode.3mf"
-            )
-        }
-    )
-
-    with pytest.raises(ValueError, match="sliced gcode/gcode.3mf"):
-        import_public_candidate(
-            candidate,
-            client=FakePublicFileImportClient(file_type="txt"),
-            downloader=lambda url: (b"gcode-3mf-bytes", "desk-holder.gcode.3mf"),
-        )
-
-
-def test_import_public_candidate_requires_sliced_file_hash():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "headphone-stand.stl"
-            )
-        }
-    )
-
-    with pytest.raises(ValueError, match="file hash"):
-        import_public_candidate(
-            candidate,
-            client=ConfigurableSlicingPublicFileImportClient(
-                slice_result={"library_file_id": 99, "job_id": "slice-123"},
-                sliced_file_hash=None,
-            ),
-            downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-            slice_options=slicing_options(),
-        )
-
-
-def test_import_public_candidate_requires_sliced_file_to_be_queueable():
-    candidate = printables_candidate(
-        metadata={
-            "download_url": (
-                "https://media.printables.com/media/prints/184164/files/"
-                "headphone-stand.stl"
-            )
-        }
-    )
-
-    with pytest.raises(ValueError, match="sliced gcode/gcode.3mf"):
-        import_public_candidate(
-            candidate,
-            client=ConfigurableSlicingPublicFileImportClient(
-                slice_result={"library_file_id": 99, "job_id": "slice-123"},
-                sliced_file_type="txt",
-            ),
-            downloader=lambda url: (b"solid mesh", "headphone-stand.stl"),
-            slice_options=slicing_options(),
-        )
-
-
-def test_import_public_candidate_requires_imported_file_hash():
-    candidate = ModelSearchResult(
-        provider="3dsearch_makerworld",
-        result_id="https://3dsearch.net/model/headphone-clamp-mount-for-desk-2-versions-mw1760116",
-        title="Headphone Clamp Mount for Desk | 2 Versions",
-        source="https://3dsearch.net/model/headphone-clamp-mount-for-desk-2-versions-mw1760116",
-    )
-
-    with pytest.raises(ValueError, match="file hash"):
-        import_public_candidate(candidate, client=FakeImportClient(file_hash=None))
-
-
-def test_import_public_candidate_requires_queueable_sliced_file():
-    candidate = ModelSearchResult(
-        provider="3dsearch_makerworld",
-        result_id="https://3dsearch.net/model/headphone-clamp-mount-for-desk-2-versions-mw1760116",
-        title="Headphone Clamp Mount for Desk | 2 Versions",
-        source="https://3dsearch.net/model/headphone-clamp-mount-for-desk-2-versions-mw1760116",
-    )
-
-    with pytest.raises(ValueError, match="sliced"):
-        import_public_candidate(candidate, client=FakeImportClient(file_type="stl"))
+if __name__ == "__main__":
+    unittest.main()

@@ -1,13 +1,54 @@
 # Claude Setup
 
-Use Print Concierge as the safety workflow layer, not as a general Bambuddy API proxy.
+Connect Claude Desktop or Claude Code to Print Concierge's built-in zero-dependency stdio MCP server. Claude only handles natural-language chat; Print Concierge enforces policy, verification, approval mode, and secret redaction locally.
 
-Recommended profile shape:
+## MCP Server Configuration
 
-- Add the Print Concierge MCP server only.
-- Configure `BAMBUDDY_BASE_URL` and `BAMBUDDY_API_KEY` from `.env.example`.
-- Use a Bambuddy token with the least privileges needed for archive reads, printer status, public imports, slicing, and local approval queueing.
-- Avoid loading broad Bambuddy MCP tools in the same Claude profile. That separation prevents a model from bypassing the curated planning flow.
-- Mark `queue_print_request(request_id)` as a sensitive tool and require per-call confirmation.
+Use [`packages/claude/claude_desktop_config.example.json`](../packages/claude/claude_desktop_config.example.json) as a starting point.
 
-Available V1.3 MCP actions are intentionally narrow: list printers, get printer status, list slicer presets, search Bambuddy archives plus public discovery indexes, call `import_public_candidate` for supported MakerWorld candidates and trusted direct-file Printables/Thingiverse candidates, prepare a print plan only for archive/imported trusted items, create a pending print request, queue that exact request through `queue_print_request`, poll request status, and check job status. There is one sensitive scoped queue tool and no raw Bambuddy queue/start/pause/cancel tools. Queueing is policy-gated, audited, capability-mode controlled, and manual-start by default.
+With Print Concierge installed (`pip install .`):
+
+```json
+{
+  "mcpServers": {
+    "print-concierge": {
+      "command": "print-concierge-mcp",
+      "env": {
+        "BAMBUDDY_BASE_URL": "http://127.0.0.1:8000",
+        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}",
+        "PRINT_CONCIERGE_APPROVAL_MODE": "host_confirm"
+      }
+    }
+  }
+}
+```
+
+Or zero-install directly from a cloned repo (Python 3.11+ stdlib only):
+
+```json
+{
+  "mcpServers": {
+    "print-concierge": {
+      "command": "python3",
+      "args": ["-m", "print_concierge.mcp"],
+      "env": {
+        "PYTHONPATH": "/path/to/print-concierge/src",
+        "BAMBUDDY_BASE_URL": "http://127.0.0.1:8000",
+        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}",
+        "PRINT_CONCIERGE_APPROVAL_MODE": "host_confirm"
+      }
+    }
+  }
+}
+```
+
+## Skill Installation
+
+Copy or symlink [`packages/claude/SKILL.md`](../packages/claude/SKILL.md) (which points to the canonical [`skills/print-concierge/SKILL.md`](../skills/print-concierge/SKILL.md)) into your Claude skills directory.
+
+## Recommended Safety Settings
+
+- Do not load broad `bambuddy-mcp` tools in the same Claude profile.
+- Keep `queue_print_request` on per-call confirmation (advertised automatically via `destructiveHint=True`).
+- For strict out-of-band approval where Claude cannot submit a job until you approve it in a local terminal, set `PRINT_CONCIERGE_APPROVAL_MODE=local_cli` and approve with `print-concierge approvals approve <request_id>`.
+- Print Concierge exposes exactly 12 tools (`list_printers`, `get_printer_status`, `get_printer_snapshot`, `list_slicer_presets`, `search_archive_or_models`, `get_public_import_status`, `import_public_candidate`, `prepare_print_plan`, `create_print_request`, `get_print_request_status`, `queue_print_request`, `get_job_status`) and no raw `start_print`, `pause`, or `cancel` endpoints.

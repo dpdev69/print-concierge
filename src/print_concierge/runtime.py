@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from dataclasses import is_dataclass
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -16,8 +16,9 @@ from print_concierge.models import (
     PrintPlan,
     PrinterInfo,
     RiskFlag,
+    to_jsonable,
 )
-from print_concierge.policy import PolicyConfig, PolicyEngine
+from print_concierge.policy import APPROVAL_MODES, PolicyConfig, PolicyEngine
 
 
 def _utc_now() -> datetime:
@@ -25,86 +26,130 @@ def _utc_now() -> datetime:
 
 
 def _iso(value: datetime) -> str:
-    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return (
+        value.astimezone(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 def _parse_iso(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def _jsonable(value: Any) -> Any:
-    if hasattr(value, "to_dict"):
-        return value.to_dict()
-    if is_dataclass(value):
-        return value.__dict__
-    if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, list):
-        return [_jsonable(item) for item in value]
-    return value
-
-
 class RuntimeState:
     def __init__(self, path: str | Path | None = None) -> None:
         configured = path or os.environ.get("PRINT_CONCIERGE_STATE_DB")
         self.path = Path(configured or "~/.print-concierge/state.sqlite3").expanduser()
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._initialized = False
+
+    def __enter__(self) -> "RuntimeState":
+        self.initialize()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
 
     def initialize(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.parent.chmod(0o700)
-        with sqlite3.connect(self.path) as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS print_plans (
-                    plan_hash TEXT PRIMARY KEY,
-                    job_id TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+        with self._lock:
+            self._connect()
+
+    def _connect(self) -> sqlite3.Connection:
+        with self._lock:
+            if self._conn is not None:
+                return self._conn
+
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.path.parent.chmod(0o700)
+            except OSError:
+                pass
+
+            conn = sqlite3.connect(self.path, check_same_thread=False)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS print_plans (
+                        plan_hash TEXT PRIMARY KEY,
+                        job_id TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS print_requests (
-                    request_id TEXT PRIMARY KEY,
-                    plan_hash TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    approved_at TEXT,
-                    rejected_at TEXT,
-                    queued_at TEXT,
-                    queue_job_id TEXT,
-                    queue_result_json TEXT,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY(plan_hash) REFERENCES print_plans(plan_hash)
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS print_requests (
+                        request_id TEXT PRIMARY KEY,
+                        plan_hash TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
+                        approved_at TEXT,
+                        rejected_at TEXT,
+                        queued_at TEXT,
+                        queue_job_id TEXT,
+                        queue_result_json TEXT,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY(plan_hash) REFERENCES print_plans(plan_hash)
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS queue_results (
-                    job_id TEXT PRIMARY KEY,
-                    plan_hash TEXT NOT NULL,
-                    queue_payload_json TEXT NOT NULL,
-                    queue_result_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY(plan_hash) REFERENCES print_plans(plan_hash)
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_print_requests_status_created
+                    ON print_requests(status, created_at DESC)
+                    """
                 )
-                """
-            )
-            connection.commit()
-        self.path.chmod(0o600)
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS queue_results (
+                        job_id TEXT PRIMARY KEY,
+                        plan_hash TEXT NOT NULL,
+                        queue_payload_json TEXT NOT NULL,
+                        queue_result_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY(plan_hash) REFERENCES print_plans(plan_hash)
+                    )
+                    """
+                )
+                conn.commit()
+            except Exception:
+                conn.close()
+                raise
+
+            if not self._initialized:
+                try:
+                    self.path.chmod(0o600)
+                except OSError:
+                    pass
+                self._initialized = True
+
+            self._conn = conn
+            return conn
 
     def save_plan(self, plan: Mapping[str, Any]) -> None:
         payload = dict(plan)
         plan_hash = str(payload["plan_hash"])
         job_id = str(payload["job_id"])
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            connection.execute(
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
                 """
                 INSERT OR REPLACE INTO print_plans
                     (plan_hash, job_id, payload_json, created_at)
@@ -117,12 +162,12 @@ class RuntimeState:
                     _iso(_utc_now()),
                 ),
             )
-            connection.commit()
+            conn.commit()
 
     def get_plan(self, plan_hash: str) -> dict[str, Any]:
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            row = connection.execute(
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
                 "SELECT payload_json FROM print_plans WHERE plan_hash = ?",
                 (plan_hash,),
             ).fetchone()
@@ -135,7 +180,6 @@ class RuntimeState:
     ) -> dict[str, Any]:
         payload = dict(plan)
         self._validate_plan_hash(payload)
-        self.save_plan(payload)
         now = _utc_now()
         request = {
             "request_id": f"req_{uuid4().hex}",
@@ -155,9 +199,22 @@ class RuntimeState:
             "expires_at": _iso(now + ttl),
             "created_at": _iso(now),
         }
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            connection.execute(
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO print_plans
+                    (plan_hash, job_id, payload_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    request["plan_hash"],
+                    request["job_id"],
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    request["created_at"],
+                ),
+            )
+            conn.execute(
                 """
                 INSERT INTO print_requests
                     (
@@ -184,85 +241,112 @@ class RuntimeState:
                     request["created_at"],
                 ),
             )
-            connection.commit()
+            conn.commit()
         return dict(request)
 
     def get_print_request(self, request_id: str) -> dict[str, Any]:
-        request = self._get_print_request_raw(request_id)
-        if (
-            request["status"] == "pending_user_approval"
-            and _utc_now() > _parse_iso(str(request["expires_at"]))
-        ):
-            request = self._set_request_status(request_id, "expired")
-        return request
+        with self._lock:
+            conn = self._connect()
+            return self._get_print_request_locked(conn, request_id)
 
     def list_print_requests(
         self, *, status: str | None = None, limit: int = 20
     ) -> list[dict[str, Any]]:
-        self.initialize()
-        query = """
-            SELECT
-                payload_json,
-                status,
-                approved_at,
-                rejected_at,
-                queued_at,
-                queue_job_id,
-                queue_result_json,
-                expires_at
-            FROM print_requests
-        """
-        params: list[Any] = []
-        if status:
-            query += " WHERE status = ?"
-            params.append(status)
-        query += " ORDER BY created_at DESC LIMIT ?"
-        params.append(limit)
-        with sqlite3.connect(self.path) as connection:
-            rows = connection.execute(query, params).fetchall()
-        return [self.get_print_request(self._request_from_row(row)["request_id"]) for row in rows]
+        with self._lock:
+            conn = self._connect()
+            self._expire_overdue_requests_locked(conn)
+            query = """
+                SELECT
+                    payload_json,
+                    status,
+                    approved_at,
+                    rejected_at,
+                    queued_at,
+                    queue_job_id,
+                    queue_result_json,
+                    expires_at
+                FROM print_requests
+            """
+            params: list[Any] = []
+            if status:
+                query += " WHERE status = ?"
+                params.append(status)
+            query += " ORDER BY created_at DESC LIMIT ?"
+            params.append(int(limit))
+            rows = conn.execute(query, params).fetchall()
+        return [self._request_from_row(row) for row in rows]
 
     def approve_print_request(self, request_id: str) -> dict[str, Any]:
-        request = self.get_print_request(request_id)
-        if request["status"] != "pending_user_approval":
-            raise ValueError(f"print request is not pending: {request['status']}")
-        return self._set_request_status(request_id, "approved", approved_at=_iso(_utc_now()))
+        with self._lock:
+            conn = self._connect()
+            request = self._get_print_request_locked(conn, request_id)
+            if request["status"] != "pending_user_approval":
+                raise ValueError(f"print request is not pending: {request['status']}")
+            return self._set_request_status_locked(
+                conn, request, "approved", approved_at=_iso(_utc_now())
+            )
 
     def reject_print_request(self, request_id: str) -> dict[str, Any]:
-        request = self.get_print_request(request_id)
-        if request["status"] != "pending_user_approval":
-            raise ValueError(f"print request is not pending: {request['status']}")
-        return self._set_request_status(request_id, "rejected", rejected_at=_iso(_utc_now()))
+        with self._lock:
+            conn = self._connect()
+            request = self._get_print_request_locked(conn, request_id)
+            if request["status"] != "pending_user_approval":
+                raise ValueError(f"print request is not pending: {request['status']}")
+            return self._set_request_status_locked(
+                conn, request, "rejected", rejected_at=_iso(_utc_now())
+            )
 
-    def load_approved_request_plan(self, request_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        request = self.get_print_request(request_id)
-        if request["status"] == "queued":
-            raise ValueError("print request already used")
-        if request["status"] != "approved":
-            raise ValueError(f"print request is not approved: {request['status']}")
-        plan = self.get_plan(str(request["plan_hash"]))
-        self._validate_request_binding(request, plan)
-        return request, plan
+    def load_approved_request_plan(
+        self, request_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            request = self._get_print_request_locked(conn, request_id)
+            if request["status"] == "queued":
+                raise ValueError("print request already used")
+            if request["status"] != "approved":
+                raise ValueError(f"print request is not approved: {request['status']}")
+            plan = self._get_plan_locked(conn, str(request["plan_hash"]))
+            self._validate_request_binding(request, plan)
+            return request, plan
 
-    def load_queueable_request_plan(self, request_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        request = self.get_print_request(request_id)
-        self._raise_if_not_queueable(request["status"])
-        plan = self.get_plan(str(request["plan_hash"]))
-        self._validate_request_binding(request, plan)
-        return request, plan
+    def load_queueable_request_plan(
+        self, request_id: str, *, approval_mode: str = "host_confirm"
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            request = self._get_print_request_locked(conn, request_id)
+            self._raise_if_not_queueable(
+                request["status"],
+                request_id=request_id,
+                approval_mode=approval_mode,
+            )
+            plan = self._get_plan_locked(conn, str(request["plan_hash"]))
+            self._validate_request_binding(request, plan)
+            return request, plan
 
-    def claim_request_for_queue(self, request_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        request, plan = self.load_queueable_request_plan(request_id)
-        now = _iso(_utc_now())
-        updated = {
-            **request,
-            "status": "queueing",
-            "queueing_at": now,
-            "approved_at": request.get("approved_at") or now,
-        }
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            cursor = connection.execute(
+    def claim_request_for_queue(
+        self, request_id: str, *, approval_mode: str = "host_confirm"
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            request = self._get_print_request_locked(conn, request_id)
+            self._raise_if_not_queueable(
+                request["status"],
+                request_id=request_id,
+                approval_mode=approval_mode,
+            )
+            plan = self._get_plan_locked(conn, str(request["plan_hash"]))
+            self._validate_request_binding(request, plan)
+
+            now = _iso(_utc_now())
+            updated = {
+                **request,
+                "status": "queueing",
+                "queueing_at": now,
+                "approved_at": request.get("approved_at") or now,
+            }
+            cursor = conn.execute(
                 """
                 UPDATE print_requests
                 SET
@@ -279,13 +363,17 @@ class RuntimeState:
                     request["status"],
                 ),
             )
-            connection.commit()
+            conn.commit()
 
-        if cursor.rowcount != 1:
-            latest = self.get_print_request(request_id)
-            self._raise_if_not_queueable(latest["status"])
-            raise ValueError("print request could not be claimed for queue")
-        return updated, plan
+            if cursor.rowcount != 1:
+                latest = self._get_print_request_locked(conn, request_id)
+                self._raise_if_not_queueable(
+                    latest["status"],
+                    request_id=request_id,
+                    approval_mode=approval_mode,
+                )
+                raise ValueError("print request could not be claimed for queue")
+            return updated, plan
 
     def save_queue_result(
         self,
@@ -295,9 +383,9 @@ class RuntimeState:
         queue_payload: Mapping[str, Any],
         queue_result: Mapping[str, Any],
     ) -> None:
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            connection.execute(
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
                 """
                 INSERT OR REPLACE INTO queue_results
                     (job_id, plan_hash, queue_payload_json, queue_result_json, created_at)
@@ -311,7 +399,7 @@ class RuntimeState:
                     _iso(_utc_now()),
                 ),
             )
-            connection.commit()
+            conn.commit()
 
     def mark_request_queued(
         self,
@@ -323,23 +411,31 @@ class RuntimeState:
         queue_result: Mapping[str, Any],
     ) -> dict[str, Any]:
         now = _iso(_utc_now())
-        self.save_queue_result(
-            plan_hash=plan_hash,
-            job_id=job_id,
-            queue_payload=queue_payload,
-            queue_result=queue_result,
-        )
-        request = self.get_print_request(request_id)
-        updated = {
-            **request,
-            "status": "queued",
-            "queued_at": now,
-            "queue_job_id": job_id,
-            "queue_result": dict(queue_result),
-        }
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            connection.execute(
+        with self._lock:
+            conn = self._connect()
+            request = self._get_print_request_locked(conn, request_id)
+            updated = {
+                **request,
+                "status": "queued",
+                "queued_at": now,
+                "queue_job_id": job_id,
+                "queue_result": dict(queue_result),
+            }
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO queue_results
+                    (job_id, plan_hash, queue_payload_json, queue_result_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    plan_hash,
+                    json.dumps(dict(queue_payload), ensure_ascii=False, sort_keys=True),
+                    json.dumps(dict(queue_result), ensure_ascii=False, sort_keys=True),
+                    now,
+                ),
+            )
+            conn.execute(
                 """
                 UPDATE print_requests
                 SET
@@ -359,22 +455,22 @@ class RuntimeState:
                     request_id,
                 ),
             )
-            connection.commit()
-        return updated
+            conn.commit()
+            return updated
 
     def mark_request_failed(self, *, request_id: str, error: str) -> dict[str, Any]:
         now = _iso(_utc_now())
-        request = self.get_print_request(request_id)
         message = str(error)[:500]
-        updated = {
-            **request,
-            "status": "failed",
-            "failed_at": now,
-            "queue_error": message,
-        }
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            cursor = connection.execute(
+        with self._lock:
+            conn = self._connect()
+            request = self._get_print_request_locked(conn, request_id)
+            updated = {
+                **request,
+                "status": "failed",
+                "failed_at": now,
+                "queue_error": message,
+            }
+            cursor = conn.execute(
                 """
                 UPDATE print_requests
                 SET
@@ -389,10 +485,10 @@ class RuntimeState:
                     "queueing",
                 ),
             )
-            connection.commit()
-        if cursor.rowcount != 1:
-            return self.get_print_request(request_id)
-        return updated
+            conn.commit()
+            if cursor.rowcount != 1:
+                return self._get_print_request_locked(conn, request_id)
+            return updated
 
     @staticmethod
     def _validate_request_binding(
@@ -416,21 +512,36 @@ class RuntimeState:
             raise ValueError("print request binding mismatch")
 
     @staticmethod
-    def _raise_if_not_queueable(status: str) -> None:
+    def _raise_if_not_queueable(
+        status: str,
+        *,
+        request_id: str = "",
+        approval_mode: str = "host_confirm",
+    ) -> None:
+        if approval_mode not in APPROVAL_MODES:
+            raise ValueError(
+                "approval_mode must be one of: " + ", ".join(sorted(APPROVAL_MODES))
+            )
         if status == "queued":
             raise ValueError("print request already used")
         if status == "queueing":
             raise ValueError("print request already queueing")
         if status not in {"pending_user_approval", "approved"}:
             raise ValueError(f"print request cannot be queued: {status}")
+        if approval_mode == "local_cli" and status != "approved":
+            raise ValueError(
+                "print request requires local CLI approval before queueing "
+                f"(run: print-concierge approvals approve {request_id})"
+            )
 
     @staticmethod
     def _request_summary(plan: Mapping[str, Any]) -> dict[str, Any]:
         model = dict(plan.get("model") or {})
+        model_meta = dict(model.get("metadata") or {})
         printer = dict(plan.get("printer") or {})
         return {
             "title": str(model.get("title") or plan.get("job_id")),
-            "file_name": model.get("file_name"),
+            "file_name": model.get("file_name") or model_meta.get("file_name"),
             "file_hash": str(plan.get("file_hash", "")),
             "printer_id": str(printer.get("printer_id", "")),
             "printer": printer.get("display_name") or printer.get("printer_id"),
@@ -467,7 +578,9 @@ class RuntimeState:
             slicer_settings=dict(plan.get("slicer_settings") or {}),
             estimated_grams=plan.get("estimated_grams"),
             estimated_minutes=plan.get("estimated_minutes"),
-            created_at=str(plan.get("created_at")) if plan.get("created_at") else _iso(_utc_now()),
+            created_at=str(plan.get("created_at"))
+            if plan.get("created_at")
+            else _iso(_utc_now()),
             transient_metadata=dict(plan.get("transient_metadata") or {}),
             status=plan.get("status", "confirmation_required"),
         )
@@ -490,65 +603,133 @@ class RuntimeState:
         request["expires_at"] = str(row[7])
         return request
 
-    def _set_request_status(
+    def _get_plan_locked(
+        self, conn: sqlite3.Connection, plan_hash: str
+    ) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT payload_json FROM print_plans WHERE plan_hash = ?",
+            (plan_hash,),
+        ).fetchone()
+        if row is None:
+            raise LookupError("print plan was not found")
+        return dict(json.loads(row[0]))
+
+    def _get_print_request_raw_locked(
+        self, conn: sqlite3.Connection, request_id: str
+    ) -> dict[str, Any]:
+        row = conn.execute(
+            """
+            SELECT
+                payload_json,
+                status,
+                approved_at,
+                rejected_at,
+                queued_at,
+                queue_job_id,
+                queue_result_json,
+                expires_at
+            FROM print_requests
+            WHERE request_id = ?
+            """,
+            (request_id,),
+        ).fetchone()
+        if row is None:
+            raise LookupError("print request was not found")
+        return self._request_from_row(row)
+
+    def _get_print_request_locked(
+        self, conn: sqlite3.Connection, request_id: str
+    ) -> dict[str, Any]:
+        request = self._get_print_request_raw_locked(conn, request_id)
+        if (
+            request["status"] == "pending_user_approval"
+            and _utc_now() > _parse_iso(str(request["expires_at"]))
+        ):
+            request = self._set_request_status_locked(conn, request, "expired")
+        return request
+
+    def _set_request_status_locked(
         self,
-        request_id: str,
+        conn: sqlite3.Connection,
+        request: Mapping[str, Any],
         status: str,
         *,
         approved_at: str | None = None,
         rejected_at: str | None = None,
     ) -> dict[str, Any]:
-        request = self._get_print_request_raw(request_id)
         updated = {**request, "status": status}
         if approved_at:
             updated["approved_at"] = approved_at
         if rejected_at:
             updated["rejected_at"] = rejected_at
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            connection.execute(
-                """
-                UPDATE print_requests
-                SET
-                    status = ?,
-                    payload_json = ?,
-                    approved_at = COALESCE(?, approved_at),
-                    rejected_at = COALESCE(?, rejected_at)
-                WHERE request_id = ?
-                """,
-                (
-                    status,
-                    json.dumps(updated, ensure_ascii=False, sort_keys=True),
-                    approved_at,
-                    rejected_at,
-                    request_id,
-                ),
-            )
-            connection.commit()
+        conn.execute(
+            """
+            UPDATE print_requests
+            SET
+                status = ?,
+                payload_json = ?,
+                approved_at = COALESCE(?, approved_at),
+                rejected_at = COALESCE(?, rejected_at)
+            WHERE request_id = ?
+            """,
+            (
+                status,
+                json.dumps(updated, ensure_ascii=False, sort_keys=True),
+                approved_at,
+                rejected_at,
+                str(request["request_id"]),
+            ),
+        )
+        conn.commit()
         return updated
 
-    def _get_print_request_raw(self, request_id: str) -> dict[str, Any]:
-        self.initialize()
-        with sqlite3.connect(self.path) as connection:
-            row = connection.execute(
-                """
-                SELECT
-                    payload_json,
-                    status,
-                    approved_at,
-                    rejected_at,
-                    queued_at,
-                    queue_job_id,
-                    queue_result_json,
-                    expires_at
-                FROM print_requests
-                WHERE request_id = ?
-                """,
-                (request_id,),
-            ).fetchone()
-        if row is None:
-            raise LookupError("print request was not found")
-        return self._request_from_row(row)
+    def _expire_overdue_requests_locked(self, conn: sqlite3.Connection) -> int:
+        now = _utc_now()
+        now_iso = _iso(now)
+        overdue_rows = conn.execute(
+            """
+            SELECT
+                payload_json,
+                status,
+                approved_at,
+                rejected_at,
+                queued_at,
+                queue_job_id,
+                queue_result_json,
+                expires_at
+            FROM print_requests
+            WHERE status = 'pending_user_approval' AND expires_at <= ?
+            """,
+            (now_iso,),
+        ).fetchall()
+        if not overdue_rows:
+            return 0
+
+        updates: list[tuple[str, str]] = []
+        for row in overdue_rows:
+            if now <= _parse_iso(str(row[7])):
+                continue
+            request = self._request_from_row(row)
+            updated = {**request, "status": "expired"}
+            updates.append(
+                (
+                    json.dumps(updated, ensure_ascii=False, sort_keys=True),
+                    str(request["request_id"]),
+                )
+            )
+        if not updates:
+            return 0
+
+        conn.executemany(
+            """
+            UPDATE print_requests
+            SET status = 'expired', payload_json = ?
+            WHERE request_id = ? AND status = 'pending_user_approval'
+            """,
+            updates,
+        )
+        conn.commit()
+        return len(updates)
 
 
 class RuntimeApprovalService:
@@ -563,8 +744,8 @@ class RuntimeApprovalService:
         self.ttl = ttl
         self.audit_logger = audit_logger
 
-    def create_print_request(self, plan: Mapping[str, Any]) -> dict[str, Any]:
-        payload = _jsonable(plan)
+    def create_print_request(self, plan: PrintPlan | Mapping[str, Any]) -> dict[str, Any]:
+        payload = to_jsonable(plan)
         request = self.state.create_print_request(payload, ttl=self.ttl)
         self._record("print_request.created", request)
         return request
@@ -623,10 +804,27 @@ class RuntimeQueueGateway:
     def queue_approved_print(self, request_id: str) -> dict[str, Any]:
         return self.queue_print_request(request_id)
 
-    def queue_print_request(self, request_id: str) -> dict[str, Any]:
+    def queue_print_request(
+        self,
+        request_id: str,
+        *,
+        remote: bool | None = None,
+        snapshot_id: str | None = None,
+    ) -> dict[str, Any]:
         if self.client is None or not hasattr(self.client, "queue_print"):
             raise TypeError("Bambuddy queue client is not configured")
         request, plan = self.state.load_queueable_request_plan(request_id)
+        effective_remote = (
+            _env_bool("PRINT_CONCIERGE_REMOTE_QUEUE", default=False)
+            if remote is None
+            else bool(remote)
+        )
+        effective_snapshot_id = (
+            snapshot_id
+            or plan.get("snapshot_id")
+            or request.get("snapshot_id")
+            or (plan.get("transient_metadata") or {}).get("snapshot_id")
+        )
         decision = self.policy_engine.evaluate(
             action="queue_print",
             plan=plan,
@@ -634,9 +832,8 @@ class RuntimeQueueGateway:
             chat_id=str(request["chat_id"]),
             printer_id=str(request["printer_id"]),
             confirmation_id=str(request["request_id"]),
-            remote=_env_bool("PRINT_CONCIERGE_REMOTE_QUEUE", default=False),
-            snapshot_id=str(plan.get("snapshot_id") or request.get("snapshot_id") or "")
-            or None,
+            remote=effective_remote,
+            snapshot_id=str(effective_snapshot_id) if effective_snapshot_id else None,
         )
         if not decision.allowed:
             self._record(
@@ -649,7 +846,8 @@ class RuntimeQueueGateway:
                 },
             )
             raise ValueError(
-                "queue policy denied: " + "; ".join(decision.reasons or decision.risk_flags)
+                "queue policy denied: "
+                + "; ".join(decision.reasons or decision.risk_flags)
             )
         self._record(
             "print_request.queue.policy_allowed",
@@ -657,7 +855,10 @@ class RuntimeQueueGateway:
             plan=plan,
             details={"risk_flags": decision.risk_flags},
         )
-        request, plan = self.state.claim_request_for_queue(request_id)
+        request, plan = self.state.claim_request_for_queue(
+            request_id,
+            approval_mode=self.policy_engine.config.approval_mode,
+        )
         self._record("print_request.queue.claimed", request=request, plan=plan)
         queue_payload = {
             **plan,

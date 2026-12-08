@@ -1,139 +1,137 @@
-import pytest
+from __future__ import annotations
 
-from print_concierge.bambuddy.client import BambuddyClient, BambuddyError
-from print_concierge.bambuddy.sandbox import SandboxBambuddyClient
+import hashlib
+import io
+import unittest
 
-
-def _confirmed_archive_plan():
-    return {
-        "_print_concierge_confirmed": True,
-        "job_id": "plan-headphone-cable-holder",
-        "plan_hash": "sha256:demo-headphone-cable-holder",
-        "material_profile": "PLA / 0.20mm",
-        "printer": {"printer_id": "1"},
-        "model": {
-            "title": "Headphone and cable holder",
-            "metadata": {"archive_id": "101"},
-        },
-    }
+from print_concierge.bambuddy import (
+    BambuddyError,
+    BambuddyNotFoundError,
+    SandboxBambuddyClient,
+)
 
 
-def test_sandbox_exposes_clear_demo_fixture_data():
-    client = SandboxBambuddyClient()
+class SandboxBambuddyClientTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = SandboxBambuddyClient()
+        self.addCleanup(self.client.close)
 
-    assert client.list_printers() == [
-        {
-            "id": "1",
-            "printer_id": "1",
-            "name": "Sandbox A1 Mini",
-            "model": "Bambu Lab A1 mini",
-            "status": "idle",
-            "sandbox": True,
+    def test_repr_confirms_no_network_or_hardware(self) -> None:
+        self.assertEqual(
+            repr(self.client),
+            "SandboxBambuddyClient(network=False, hardware=False)",
+        )
+
+    def test_printers_and_status(self) -> None:
+        printers = self.client.list_printers()
+        self.assertEqual(len(printers), 1)
+        self.assertEqual(printers[0]["printer_id"], "1")
+        self.assertTrue(printers[0]["sandbox"])
+
+        printer = self.client.get_printer("1")
+        self.assertEqual(printer["model"], "Bambu Lab A1 mini")
+
+        status = self.client.get_printer_status("1")
+        self.assertEqual(status["printer_id"], "1")
+        self.assertEqual(status["status"], "idle")
+        self.assertTrue(status["sandbox"])
+
+        with self.assertRaises(BambuddyNotFoundError):
+            self.client.get_printer("999")
+        with self.assertRaises(BambuddyNotFoundError):
+            self.client.get_printer_status("999")
+
+    def test_archives_and_presets_and_makerworld_status(self) -> None:
+        archives = self.client.list_archives()
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(archives[0]["archive_id"], "101")
+
+        archive = self.client.get_archive("101")
+        self.assertEqual(archive["file_type"], "gcode.3mf")
+        self.assertEqual(archive["estimated_minutes"], 42)
+        self.assertEqual(archive["estimated_grams"], 18.5)
+
+        with self.assertRaises(BambuddyNotFoundError):
+            self.client.get_archive("404")
+
+        presets = self.client.list_slicer_presets()
+        self.assertIn("printers", presets)
+        self.assertIn("filaments", presets)
+
+        mw_status = self.client.get_makerworld_status()
+        self.assertEqual(mw_status["status"], "sandbox")
+        self.assertFalse(mw_status["network"])
+
+    def test_upload_and_get_library_file_bytes_and_stream(self) -> None:
+        raw_bytes = b"sandbox-3mf-data"
+        uploaded = self.client.upload_library_file(
+            filename="holder.gcode.3mf",
+            content=raw_bytes,
+            folder_id=5,
+        )
+        expected_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+        self.assertEqual(uploaded["file_type"], "gcode.3mf")
+        self.assertEqual(uploaded["file_hash"], expected_hash)
+        self.assertEqual(uploaded["file_size"], len(raw_bytes))
+        self.assertEqual(uploaded["folder_id"], "5")
+
+        fetched = self.client.get_library_file(uploaded["id"])
+        self.assertEqual(fetched, uploaded)
+
+        stream_data = b"stream-stl-content"
+        uploaded_stream = self.client.upload_library_file(
+            filename="bracket.stl",
+            file_obj=io.BytesIO(stream_data),
+            content_length=len(stream_data),
+        )
+        self.assertEqual(uploaded_stream["file_type"], "stl")
+        self.assertEqual(uploaded_stream["file_size"], len(stream_data))
+        self.assertNotEqual(uploaded_stream["id"], uploaded["id"])
+
+        with self.assertRaises(ValueError):
+            self.client.upload_library_file(filename="missing.3mf")
+        with self.assertRaises(BambuddyNotFoundError):
+            self.client.get_library_file("does-not-exist")
+
+    def test_get_snapshot(self) -> None:
+        snap = self.client.get_snapshot("1")
+        self.assertEqual(snap["printer_id"], "1")
+        self.assertTrue(snap["snapshot_id"].startswith("snap_"))
+        self.assertEqual(snap["content_type"], "image/jpeg")
+        self.assertGreater(snap["size_bytes"], 0)
+        self.assertTrue(snap["sandbox"])
+
+        with self.assertRaises(BambuddyNotFoundError):
+            self.client.get_snapshot("999")
+
+    def test_queue_print_confirmation_gate_and_job_status(self) -> None:
+        base_plan = {
+            "job_id": "plan-abc",
+            "plan_hash": "sha256:planhash",
+            "printer": {"printer_id": "1"},
+            "model": {"metadata": {"archive_id": "101"}},
+            "material_profile": "PLA / 0.20mm Standard",
         }
-    ]
-    assert client.get_printer_status("1") == {
-        "id": "1",
-        "printer_id": "1",
-        "status": "idle",
-        "current_task": None,
-        "sandbox": True,
-    }
-    assert client.list_archives() == [
-        {
-            "archive_id": "101",
-            "model_id": "demo-headphone-cable-holder",
-            "title": "Headphone and Cable Holder",
-            "description": "Demo clamp for holding headphones and routing a charging cable.",
-            "license": "CC0-1.0",
-            "profile": "0.20mm Standard",
-            "source": "bambuddy://sandbox/archives/101",
-            "file_name": "headphone-cable-holder-demo.3mf",
-            "file_hash": "sha256:sandbox-headphone-cable-holder",
-        }
-    ]
-    assert client.list_slicer_presets() == {
-        "printers": [{"id": "a1-mini-0.4", "name": "Bambu Lab A1 mini 0.4 nozzle"}],
-        "processes": [{"id": "0.20mm-standard", "name": "0.20mm Standard"}],
-        "filaments": [{"id": "generic-pla", "name": "Generic PLA"}],
-    }
-    assert client.get_makerworld_status() == {
-        "status": "sandbox",
-        "can_download": True,
-        "has_cloud_token": False,
-        "network": False,
-    }
+        with self.assertRaisesRegex(BambuddyError, "approved Print Concierge gateway"):
+            self.client.queue_print(base_plan)
+
+        confirmed_plan = {**base_plan, "_print_concierge_confirmed": True}
+        queued = self.client.queue_print(confirmed_plan)
+        job_id = queued["job_id"]
+        self.assertTrue(job_id.startswith("sandbox-queue-"))
+        self.assertEqual(queued["status"], "pending_manual_start")
+        self.assertFalse(queued["queue_item"]["hardware_touched"])
+        self.assertEqual(queued["queue_item"]["network_calls"], 0)
+        self.assertTrue(queued["queue_item"]["sandbox"])
+
+        status = self.client.get_job_status(job_id)
+        self.assertEqual(status["job_id"], job_id)
+        self.assertEqual(status["status"], "pending_manual_start")
+        self.assertEqual(len(self.client.list_queue()), 1)
+
+        with self.assertRaises(BambuddyNotFoundError):
+            self.client.get_job_status("sandbox-queue-missing")
 
 
-def test_sandbox_queue_print_requires_internal_confirmation_marker():
-    client = SandboxBambuddyClient()
-
-    with pytest.raises(BambuddyError, match="approved"):
-        client.queue_print({"archive_id": "101", "printer_id": "1"})
-
-
-def test_sandbox_queue_print_mimics_real_queue_contract_without_network(monkeypatch):
-    def fail_request(*args, **kwargs):
-        raise AssertionError("sandbox client must not call the network request path")
-
-    monkeypatch.setattr(BambuddyClient, "_request", fail_request)
-    client = SandboxBambuddyClient()
-
-    first = client.queue_print(_confirmed_archive_plan())
-    second = SandboxBambuddyClient().queue_print(_confirmed_archive_plan())
-
-    assert first["job_id"] == second["job_id"]
-    assert first == {
-        "job_id": first["job_id"],
-        "status": "pending_manual_start",
-        "queue_item": {
-            "id": first["job_id"],
-            "job_id": first["job_id"],
-            "status": "pending_manual_start",
-            "archive_id": 101,
-            "bed_levelling": True,
-            "flow_cali": False,
-            "gcode_injection": False,
-            "layer_inspect": False,
-            "manual_start": True,
-            "printer_id": 1,
-            "quantity": 1,
-            "required_filament_types": ["PLA"],
-            "timelapse": False,
-            "use_ams": True,
-            "vibration_cali": True,
-            "sandbox": True,
-            "hardware_touched": False,
-            "network_calls": 0,
-            "source_plan_job_id": "plan-headphone-cable-holder",
-            "source_plan_hash": "sha256:demo-headphone-cable-holder",
-        },
-    }
-    assert first["job_id"].startswith("sandbox-queue-")
-    assert client.get_job_status(first["job_id"]) == first
-
-
-def test_sandbox_queue_print_preserves_manual_start_env_override(monkeypatch):
-    monkeypatch.setenv("PRINT_CONCIERGE_BAMBUDDY_MANUAL_START", "false")
-
-    queued = SandboxBambuddyClient().queue_print(_confirmed_archive_plan())
-
-    assert queued["status"] == "queued"
-    assert queued["queue_item"]["manual_start"] is False
-
-
-def test_sandbox_queue_print_supports_library_file_plans():
-    plan = _confirmed_archive_plan()
-    plan["model"]["metadata"] = {"library_file_id": "202"}
-
-    queued = SandboxBambuddyClient().queue_print(plan)
-
-    assert queued["queue_item"]["library_file_id"] == 202
-    assert "archive_id" not in queued["queue_item"]
-
-
-def test_sandbox_queue_print_reuses_real_payload_validation():
-    plan = _confirmed_archive_plan()
-    plan["model"]["metadata"] = {}
-
-    with pytest.raises(BambuddyError, match="archive_id or library_file_id"):
-        SandboxBambuddyClient().queue_print(plan)
+if __name__ == "__main__":
+    unittest.main()

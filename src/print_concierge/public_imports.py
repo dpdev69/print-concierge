@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import time
@@ -7,10 +8,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Mapping
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urlsplit
 
-import httpx
-
+from print_concierge.audit import AuditLogger
+from print_concierge.http import HttpError, PooledHttpClient, StreamedDownload
+from print_concierge.models import AuditEvent
 from print_concierge.search.base import ModelSearchResult
 
 
@@ -28,7 +30,10 @@ class DownloadedPublicFile:
     filename: str | None = None
 
 
-Downloader = Callable[[str], DownloadedPublicFile | tuple[bytes, str | None] | bytes]
+Downloader = Callable[
+    [str],
+    StreamedDownload | DownloadedPublicFile | tuple[bytes, str | None] | bytes,
+]
 
 _QUEUEABLE_FILE_TYPES = {"gcode", "gcode.3mf"}
 _QUEUEABLE_FILENAME_SUFFIXES = (".gcode", ".gcode.3mf")
@@ -69,6 +74,13 @@ _TRUSTED_DOWNLOAD_DOMAINS = {
     "printables": ("printables.com",),
     "thingiverse": ("thingiverse.com",),
 }
+_FILE_ESTIMATE_KEYS = (
+    "estimated_minutes",
+    "estimated_grams",
+    "print_time_seconds",
+    "filament_used_grams",
+)
+_SLICE_POLL_BACKOFF_SECONDS = (0.3, 0.5, 1.0, 2.0)
 
 
 def import_public_candidate(
@@ -80,30 +92,67 @@ def import_public_candidate(
     downloader: Downloader | None = None,
     slice_options: Mapping[str, Any] | None = None,
     slice_wait_seconds: float | None = None,
+    http_client: PooledHttpClient | None = None,
+    audit_logger: AuditLogger | None = None,
 ) -> ModelSearchResult:
-    result = _coerce_result(selected)
-    provider = _public_import_provider(result)
-    if provider == "makerworld":
-        return _import_makerworld_candidate(
-            result,
-            client=client,
-            profile_id=profile_id,
-            folder_id=folder_id,
+    result: ModelSearchResult | None = None
+    provider: str | None = None
+    try:
+        result = _coerce_result(selected)
+        provider = _public_import_provider(result)
+        if provider == "makerworld":
+            imported = _import_makerworld_candidate(
+                result,
+                client=client,
+                profile_id=profile_id,
+                folder_id=folder_id,
+            )
+        elif provider in {"printables", "thingiverse"}:
+            imported = _import_trusted_file_candidate(
+                result,
+                provider=provider,
+                client=client,
+                folder_id=folder_id,
+                downloader=downloader,
+                slice_options=slice_options,
+                slice_wait_seconds=slice_wait_seconds,
+                http_client=http_client,
+            )
+        else:
+            raise UnsupportedPublicImportError(
+                "Automatic public import currently supports MakerWorld, Printables, or "
+                "Thingiverse candidates only."
+            )
+    except Exception as exc:
+        if audit_logger is not None:
+            audit_logger.record(
+                AuditEvent(
+                    event_type="public_import.failed",
+                    details={
+                        "provider": provider,
+                        "result_id": result.result_id if result is not None else None,
+                        "error_type": exc.__class__.__name__,
+                        "error": str(exc)[:300],
+                    },
+                )
+            )
+        raise
+
+    if audit_logger is not None:
+        audit_logger.record(
+            AuditEvent(
+                event_type="public_import.completed",
+                details={
+                    "provider": provider,
+                    "result_id": result.result_id,
+                    "library_file_id": imported.metadata.get("library_file_id"),
+                    "file_hash": imported.file_hash,
+                    "file_type": imported.metadata.get("file_type"),
+                    "source": imported.source,
+                },
+            )
         )
-    if provider in {"printables", "thingiverse"}:
-        return _import_trusted_file_candidate(
-            result,
-            provider=provider,
-            client=client,
-            folder_id=folder_id,
-            downloader=downloader,
-            slice_options=slice_options,
-            slice_wait_seconds=slice_wait_seconds,
-        )
-    raise UnsupportedPublicImportError(
-        "Automatic public import currently supports MakerWorld, Printables, or "
-        "Thingiverse candidates only."
-    )
+    return imported
 
 
 def _import_makerworld_candidate(
@@ -154,6 +203,24 @@ def _import_makerworld_candidate(
     imported_profile = import_result.get("profile_id") or resolved_profile_id
     license_name = metadata.get("license") or result.license
 
+    trusted_metadata: dict[str, Any] = {
+        "library_file_id": str(library_file_id),
+        "folder_id": str(import_result["folder_id"])
+        if import_result.get("folder_id") is not None
+        else None,
+        "source_type": "makerworld",
+        "makerworld_model_id": str(makerworld_id),
+        "makerworld_profile_id": str(imported_profile)
+        if imported_profile is not None
+        else None,
+        "file_type": file_info.get("file_type"),
+        "file_size": file_info.get("file_size"),
+        "was_existing": bool(import_result.get("was_existing", False)),
+        "verified": True,
+        "public_candidate": result.to_public_dict(),
+    }
+    trusted_metadata.update(_extract_file_estimates(file_info))
+
     return ModelSearchResult(
         provider="bambuddy_library",
         result_id=f"library:{library_file_id}",
@@ -166,22 +233,7 @@ def _import_makerworld_candidate(
         file_name=str(file_info.get("filename") or import_result.get("filename") or result.file_name),
         file_hash=str(file_hash),
         warnings=(),
-        metadata={
-            "library_file_id": str(library_file_id),
-            "folder_id": str(import_result["folder_id"])
-            if import_result.get("folder_id") is not None
-            else None,
-            "source_type": "makerworld",
-            "makerworld_model_id": str(makerworld_id),
-            "makerworld_profile_id": str(imported_profile)
-            if imported_profile is not None
-            else None,
-            "file_type": file_info.get("file_type"),
-            "file_size": file_info.get("file_size"),
-            "was_existing": bool(import_result.get("was_existing", False)),
-            "verified": True,
-            "public_candidate": result.to_public_dict(),
-        },
+        metadata=trusted_metadata,
     )
 
 
@@ -194,6 +246,7 @@ def _import_trusted_file_candidate(
     downloader: Downloader | None,
     slice_options: Mapping[str, Any] | None,
     slice_wait_seconds: float | None,
+    http_client: PooledHttpClient | None,
 ) -> ModelSearchResult:
     if client is None or not hasattr(client, "upload_library_file"):
         raise TypeError("import_public_candidate requires a Bambuddy upload client")
@@ -209,27 +262,61 @@ def _import_trusted_file_candidate(
             "can be queued as a print."
         )
 
-    downloaded = _coerce_downloaded(
-        (downloader or (lambda url: _download_public_file(url, provider=provider)))(
-            download_url
-        )
-    )
-    filename = _safe_filename(downloaded.filename or filename_hint)
-    if _is_source_filename(filename) and not normalized_slice_options:
-        raise PublicImportNeedsSlicingError(
-            f"{_PROVIDER_LABELS[provider]} source geometry must be sliced before it "
-            "can be queued as a print."
-        )
-    if not downloaded.content:
-        raise ValueError("downloaded public candidate is empty")
+    resolved_folder_id = _int_or_none(folder_id)
+    if downloader is None:
+        with _stream_public_file(
+            download_url, provider=provider, http_client=http_client
+        ) as streamed:
+            filename = _safe_filename(streamed.filename or filename_hint)
+            if _is_source_filename(filename) and not normalized_slice_options:
+                raise PublicImportNeedsSlicingError(
+                    f"{_PROVIDER_LABELS[provider]} source geometry must be sliced before it "
+                    "can be queued as a print."
+                )
+            if streamed.size <= 0:
+                raise ValueError("downloaded public candidate is empty")
+            upload_result = _upload_streamed_file(
+                client,
+                filename=filename,
+                streamed=streamed,
+                folder_id=resolved_folder_id,
+            )
+    else:
+        raw_download = downloader(download_url)
+        if isinstance(raw_download, StreamedDownload):
+            with raw_download as streamed:
+                filename = _safe_filename(streamed.filename or filename_hint)
+                if _is_source_filename(filename) and not normalized_slice_options:
+                    raise PublicImportNeedsSlicingError(
+                        f"{_PROVIDER_LABELS[provider]} source geometry must be sliced before it "
+                        "can be queued as a print."
+                    )
+                if streamed.size <= 0:
+                    raise ValueError("downloaded public candidate is empty")
+                upload_result = _upload_streamed_file(
+                    client,
+                    filename=filename,
+                    streamed=streamed,
+                    folder_id=resolved_folder_id,
+                )
+        else:
+            downloaded = _coerce_downloaded(raw_download)
+            filename = _safe_filename(downloaded.filename or filename_hint)
+            if _is_source_filename(filename) and not normalized_slice_options:
+                raise PublicImportNeedsSlicingError(
+                    f"{_PROVIDER_LABELS[provider]} source geometry must be sliced before it "
+                    "can be queued as a print."
+                )
+            if not downloaded.content:
+                raise ValueError("downloaded public candidate is empty")
+            upload_result = dict(
+                client.upload_library_file(
+                    filename=filename,
+                    content=downloaded.content,
+                    folder_id=resolved_folder_id,
+                )
+            )
 
-    upload_result = dict(
-        client.upload_library_file(
-            filename=filename,
-            content=downloaded.content,
-            folder_id=_int_or_none(folder_id),
-        )
-    )
     library_file_id = upload_result.get("id") or upload_result.get("library_file_id")
     if library_file_id is None:
         raise ValueError("public file upload response did not include a library file id")
@@ -280,6 +367,76 @@ def _import_trusted_file_candidate(
             "slice_job_id": str(slice_job_id) if slice_job_id is not None else None,
         },
     )
+
+
+def _upload_streamed_file(
+    client: Any,
+    *,
+    filename: str,
+    streamed: StreamedDownload,
+    folder_id: int | None,
+) -> dict[str, Any]:
+    supports_streaming = False
+    try:
+        params = inspect.signature(client.upload_library_file).parameters
+        supports_streaming = "file_obj" in params and "content_length" in params
+    except (TypeError, ValueError):
+        supports_streaming = False
+
+    if supports_streaming:
+        streamed.file_obj.seek(0)
+        return dict(
+            client.upload_library_file(
+                filename=filename,
+                file_obj=streamed.file_obj,
+                content_length=streamed.size,
+                folder_id=folder_id,
+            )
+        )
+    return dict(
+        client.upload_library_file(
+            filename=filename,
+            content=streamed.read_bytes(),
+            folder_id=folder_id,
+        )
+    )
+
+
+def _stream_public_file(
+    url: str,
+    *,
+    provider: str,
+    http_client: PooledHttpClient | None = None,
+) -> StreamedDownload:
+    max_bytes = _public_import_max_bytes()
+    owns_client = http_client is None
+    client = http_client or PooledHttpClient(timeout=30.0)
+    try:
+        return client.stream_download(
+            url,
+            max_bytes=max_bytes,
+            max_redirects=5,
+            timeout=30.0,
+            url_validator=lambda candidate_url: _is_trusted_download_url(
+                candidate_url, provider
+            ),
+        )
+    except UnsupportedPublicImportError:
+        raise
+    except ValueError as exc:
+        if "rejected by validator" in str(exc):
+            raise UnsupportedPublicImportError(
+                f"{_PROVIDER_LABELS[provider]} download redirected outside its "
+                "trusted provider domain."
+            ) from exc
+        raise
+    except HttpError as exc:
+        raise ValueError(
+            f"public file download failed: {exc.__class__.__name__}"
+        ) from exc
+    finally:
+        if owns_client:
+            client.close()
 
 
 def _coerce_result(selected: ModelSearchResult | Mapping[str, Any]) -> ModelSearchResult:
@@ -453,49 +610,6 @@ def _first_filename(value: Any) -> str | None:
     return None
 
 
-def _download_public_file(url: str, *, provider: str) -> DownloadedPublicFile:
-    max_bytes = _public_import_max_bytes()
-    headers = {"User-Agent": "print-concierge/0.1 (+https://github.com/)"}
-    current_url = url
-    try:
-        with httpx.Client(timeout=30.0, headers=headers, follow_redirects=False) as client:
-            for _ in range(6):
-                if not _is_trusted_download_url(current_url, provider):
-                    raise UnsupportedPublicImportError(
-                        f"{_PROVIDER_LABELS[provider]} download redirected outside its "
-                        "trusted provider domain."
-                    )
-                response = client.get(current_url)
-                if response.is_redirect:
-                    location = response.headers.get("Location")
-                    if not location:
-                        raise ValueError("public file download redirect was missing Location")
-                    current_url = urljoin(str(response.url), location)
-                    continue
-                response.raise_for_status()
-                content = _bounded_response_content(response, max_bytes=max_bytes)
-                return DownloadedPublicFile(
-                    content=content,
-                    filename=_filename_from_content_disposition(response)
-                    or _filename_from_url(current_url),
-                )
-    except httpx.HTTPError as exc:
-        raise ValueError(f"public file download failed: {exc.__class__.__name__}") from exc
-    raise ValueError("public file download followed too many redirects")
-
-
-def _bounded_response_content(response: httpx.Response, *, max_bytes: int) -> bytes:
-    content_length = response.headers.get("Content-Length")
-    if content_length and int(content_length) > max_bytes:
-        raise ValueError("public file download is larger than the configured limit")
-    chunks = bytearray()
-    for chunk in response.iter_bytes():
-        chunks.extend(chunk)
-        if len(chunks) > max_bytes:
-            raise ValueError("public file download is larger than the configured limit")
-    return bytes(chunks)
-
-
 def _public_import_max_bytes() -> int:
     raw = os.environ.get("PRINT_CONCIERGE_PUBLIC_IMPORT_MAX_BYTES", "157286400")
     try:
@@ -562,7 +676,7 @@ def _slice_uploaded_public_file(
         raise ValueError("slice response did not include a job id or output file id")
 
     deadline = time.monotonic() + _slice_wait_seconds(wait_seconds)
-    last_job: Mapping[str, Any] = {}
+    attempt = 0
     while True:
         last_job = dict(client.get_slice_job(str(slice_job_id)))
         output_file_id = _slice_job_output_file_id(last_job)
@@ -578,7 +692,10 @@ def _slice_uploaded_public_file(
             raise PublicImportNeedsSlicingError(
                 "public source slice job has not completed yet; try import again after it finishes."
             )
-        time.sleep(min(2.0, remaining))
+        backoff_idx = min(attempt, len(_SLICE_POLL_BACKOFF_SECONDS) - 1)
+        delay = _SLICE_POLL_BACKOFF_SECONDS[backoff_idx]
+        attempt += 1
+        time.sleep(min(delay, remaining))
 
 
 def _slice_wait_seconds(value: float | None) -> float:
@@ -625,6 +742,22 @@ def _is_queueable_file_info(file_info: Mapping[str, Any]) -> bool:
     return str(file_info.get("file_type") or "").casefold() in _QUEUEABLE_FILE_TYPES
 
 
+def _extract_file_estimates(file_info: Mapping[str, Any]) -> dict[str, Any]:
+    nested = (
+        file_info.get("metadata")
+        if isinstance(file_info.get("metadata"), Mapping)
+        else {}
+    )
+    estimates: dict[str, Any] = {}
+    for key in _FILE_ESTIMATE_KEYS:
+        value = file_info.get(key)
+        if value is None:
+            value = nested.get(key)
+        if value is not None and value != "":
+            estimates[key] = value
+    return estimates
+
+
 def _trusted_library_result(
     result: ModelSearchResult,
     *,
@@ -655,7 +788,7 @@ def _trusted_library_result(
     imported_source = metadata.get("source_url") or source_url or result.source
     imported_profile = import_result.get("profile_id") or result.profile
 
-    trusted_metadata = {
+    trusted_metadata: dict[str, Any] = {
         "library_file_id": str(library_file_id),
         "folder_id": str(import_result["folder_id"])
         if import_result.get("folder_id") is not None
@@ -667,6 +800,7 @@ def _trusted_library_result(
         "verified": True,
         "public_candidate": result.to_public_dict(),
     }
+    trusted_metadata.update(_extract_file_estimates(file_info))
     if download_url:
         trusted_metadata["download_url"] = download_url
     if extra_metadata:
@@ -686,17 +820,6 @@ def _trusted_library_result(
         warnings=(),
         metadata=trusted_metadata,
     )
-
-
-def _filename_from_content_disposition(response: httpx.Response) -> str | None:
-    header = response.headers.get("Content-Disposition", "")
-    match = re.search(r"filename\*=UTF-8''([^;]+)", header, flags=re.IGNORECASE)
-    if match:
-        return _safe_filename(unquote(match.group(1).strip().strip('"')))
-    match = re.search(r'filename="?([^";]+)"?', header, flags=re.IGNORECASE)
-    if match:
-        return _safe_filename(unquote(match.group(1).strip()))
-    return None
 
 
 def _filename_from_url(url: str) -> str | None:

@@ -1,24 +1,30 @@
 name: print-concierge
-version: 0.1.0
-summary: Safe Print Concierge skill package for OpenAI/Codex-style agents.
+version: 0.2.0
+summary: Zero-dependency Print Concierge skill package for safe Bambuddy 3D print workflows.
 skill: ../SKILL.md
 references:
   - ../references/workflow.md
   - ../references/safety.md
 mcp:
-  command: uv
-  args:
-    - run
-    - print-concierge-mcp
+  command: print-concierge-mcp
+  args: []
+  zero_install_fallback:
+    command: python3
+    args:
+      - -m
+      - print_concierge.mcp
 safety:
   requires_explicit_user_confirmation: true
   one_sensitive_scoped_tool: queue_print_request(request_id)
+  destructive_hint_tools:
+    - queue_print_request
+  approval_modes:
+    - host_confirm
+    - local_cli
   scoped_queue_request_only: true
-  raw_bambuddy_queue_start_pause_cancel_tools: forbidden
-  mcp_host_per_call_confirmation: required
+  raw_bambuddy_start_pause_cancel_endpoints: absent
   policy_gated: true
   audited: true
   capability_mode_controlled: true
   manual_start_by_default: true
-  no_direct_start: true
   treats_model_metadata_as_untrusted: true

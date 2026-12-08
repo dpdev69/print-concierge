@@ -1,288 +1,175 @@
-# Print Concierge for Bambuddy
+# Print Concierge
 
-Print Concierge is a safety-first workflow layer for agent-assisted 3D printing with Bambuddy and Bambu Lab printers.
+Zero-dependency local CLI and MCP safety gateway for [Bambuddy](https://github.com/maziggy/bambuddy) 3D printing workflows.
 
-It gives Claude, Codex, Hermes, OpenClaw, and other MCP-capable clients a narrow set of tools to search for models, import and verify printable files, prepare print plans, create request-bound queue actions, and report status. The MCP server does not expose raw Bambuddy queue or start-print authority to the agent.
+Print Concierge runs on Python 3.11+ standard library only (`dependencies = []`) — no `httpx`, `pydantic`, `mcp` SDK, `cryptography`, or `uvicorn`. It lets you search models, verify and import printable files, build policy-checked print plans, and submit request-bound queue jobs to Bambuddy without exposing raw printer control or credentials.
 
-V1.3 hardening incorporated skeptic feedback into the public contract: Print Concierge exposes one sensitive scoped tool, `queue_print_request(request_id)`, and no raw Bambuddy queue/start/pause/cancel tools. Queueing is policy-gated, audited, capability-mode controlled, and manual-start by default.
+## Where AI is (and isn't) involved
 
-## Overview
+| Layer | AI involved? | What it actually does |
+| --- | --- | --- |
+| **Print Concierge** | **0% AI** | Deterministic local Python CLI + stdio MCP gateway. Zero LLM code, zero ML models, zero OpenAI/Anthropic API keys, zero generative 3D or G-code. |
+| **Your chat client (optional)** | **Chat UX only** | Claude, Codex, Cursor, Hermes, or OpenClaw translates natural language (*"find a desk headphone hook"*) into tool calls and summarizes results. Never sees Bambuddy API keys, printer serial numbers, access codes, or camera URLs. Optional — the CLI works standalone. |
+| **Bambuddy + You** | **0% AI** | Owns real slicing (explicit Bambuddy presets), hardware communication, and starting prints. Print Concierge has no `start_print`, `pause`, or `cancel` endpoints in its HTTP allowlist and queues with `manual_start=true` by default so the printer never heats up or moves until a human starts it. |
 
-Print Concierge sits between an agent client and Bambuddy:
+## Architecture
 
 ```mermaid
-flowchart TD
-    Host["MCP host<br/>Claude, Codex, Hermes, OpenClaw"] --> MCP["Print Concierge MCP server"]
-    CLI["CLI / local admin"] --> Runtime["Print Concierge runtime"]
+flowchart LR
+    CLI["Standalone CLI<br/>(0% AI)"] --> Runtime["Print Concierge Runtime<br/>stdlib Python 3.11+ · WAL SQLite · JSONL audit"]
+    Host["Optional MCP Host<br/>Claude · Codex · Cursor · Hermes · OpenClaw"] --> MCP["Built-in stdio MCP Server<br/>12 curated tools · MCP Tool Annotations"]
     MCP --> Runtime
-    Runtime --> Gateway["Policy gateway<br/>request binding, capability mode, audit"]
-    Gateway --> Adapter["Bambuddy adapter<br/>archive, import, scoped queue, status"]
-    Adapter --> Bambuddy["Bambuddy"]
-    Bambuddy --> Printer["Bambu Lab printer"]
-    MCP -. "one sensitive scoped tool:<br/>queue_print_request(request_id)" .-> Gateway
+    Runtime --> Policy["Policy & Approval Gate<br/>capability_mode · approval_mode · risk checks"]
+    Policy --> Client["Allowlisted Bambuddy Client<br/>pooled keep-alive HTTP · secret redaction"]
+    Client --> Bambuddy["Bambuddy"]
+    Bambuddy --> Printer["Bambu Lab Printer<br/>(manual_start=true)"]
 ```
 
-The agent can help with discovery and planning, but Print Concierge enforces the production boundary:
+## 10-Second Sandbox Demo (No Hardware, No Install, No AI)
 
-- only trusted Bambuddy archive/library files can be prepared for queueing;
-- public model results must be imported and verified first;
-- every print plan becomes a pending request before queueing;
-- queueing is limited to a scoped `queue_print_request(request_id)` action for an existing request;
-- queueing defaults to Bambuddy manual-start behavior.
-
-This keeps the assistant useful without giving it direct, unchecked control over a physical machine.
-
-## Features
-
-- Bambuddy archive search
-- Public model discovery through 3DSEARCH
-- MakerWorld import through Bambuddy
-- Printables and Thingiverse direct-file import
-- Bambuddy source-file slicing with explicit slicer presets
-- File hash and sliced-file verification before planning
-- Curated MCP server for agent clients
-- CLI for setup, smoke tests, and local use
-- Scoped MCP/CLI queueing for existing print requests
-- Local SQLite runtime state
-- Installable skill packages for Claude, Codex, Hermes, and OpenClaw
-
-## Requirements
-
-- Python 3.11 or newer
-- `uv`
-- A running Bambuddy server reachable from this machine
-- A Bambuddy API key
-
-The Bambuddy API key should use the least privileges needed for:
-
-- archive/library reads
-- public import/library upload
-- source-file slicing, if you want STL/source imports
-- printer status
-- locally approved queueing
-
-## Installation
+Requires only Python 3.11+:
 
 ```sh
 git clone https://github.com/dpdev69/print-concierge.git
 cd print-concierge
-uv sync --extra dev --extra mcp
+
+export PRINT_CONCIERGE_BAMBUDDY_BACKEND=sandbox
+export PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED=false
+
+PYTHONPATH=src python3 -m print_concierge printers
+PYTHONPATH=src python3 -m print_concierge search "headphone"
+PYTHONPATH=src python3 -m print_concierge prepare \
+  --archive-id 101 --printer-id 1 --material PLA --profile "0.20mm Standard"
+```
+
+The built-in sandbox backend ships with a fixture A1 Mini (`id=1`) and archive item (`id=101`) and makes zero network or hardware calls.
+
+## Install or Run Directly
+
+Run directly from a clone with zero dependencies installed:
+
+```sh
+PYTHONPATH=src python3 -m print_concierge --version
+PYTHONPATH=src python3 -m print_concierge.mcp
+```
+
+Or install the `print-concierge` and `print-concierge-mcp` commands with `pip` or `uv`:
+
+```sh
+pip install .
+# or: uvx --from . print-concierge --version
+```
+
+## Standalone CLI (Zero AI)
+
+Configure Bambuddy in `.env` (see [`.env.example`](.env.example)):
+
+```sh
 cp .env.example .env
+set -a && source .env && set +a
+
+print-concierge printers
+print-concierge status 1
+print-concierge snapshot 1
+print-concierge search "desk headphone hook" --limit 5
+print-concierge slicer-presets
+
+# Prepare a verified plan from Bambuddy, create a pending request, and queue it
+PLAN_JSON="$(print-concierge prepare --archive-id 8 --printer-id 1 --material PLA --profile 0.2mm)"
+REQ_JSON="$(print-concierge request-print --plan-json "$PLAN_JSON")"
+REQ_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["request_id"])' <<< "$REQ_JSON")"
+
+print-concierge approvals show "$REQ_ID"
+print-concierge queue-request "$REQ_ID"
+# Or, when PRINT_CONCIERGE_APPROVAL_MODE=local_cli:
+# print-concierge approvals approve "$REQ_ID" --queue
 ```
 
-Edit `.env`:
+CLI subcommands: `search`, `printers`, `status`, `snapshot`, `slicer-presets`, `archives`, `prepare`, `prepare-selected`, `import-public`, `import-status`, `request-print`, `queue-request`, `job-status`, `approvals {list,show,approve,reject}`, plus `--version`.
 
-```sh
-BAMBUDDY_BASE_URL=http://YOUR-BAMBUDDY-HOST:8000
-BAMBUDDY_API_KEY=replace-with-a-least-privilege-token
-PRINT_CONCIERGE_STATE_DB=~/.print-concierge/state.sqlite3
-PRINT_CONCIERGE_AUDIT_LOG=~/.print-concierge/audit.jsonl
-PRINT_CONCIERGE_BAMBUDDY_BACKEND=real
-PRINT_CONCIERGE_BAMBUDDY_MANUAL_START=true
-PRINT_CONCIERGE_CAPABILITY_MODE=queue_enabled
-PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED=true
-```
+## Universal Agent Skill & MCP Server
 
-Keep `.env` local. The file is ignored by git. Do not put Bambuddy credentials in skill files, agent memory, screenshots, logs, or chat history.
+Print Concierge ships a built-in stdio JSON-RPC 2.0 MCP server with standard MCP Tool Annotations and a universal Agent Skill (`skills/print-concierge/`) plus shims for Claude, Codex, Hermes, and OpenClaw.
 
-## CLI Smoke Test
-
-Load your local environment:
-
-```sh
-set -a
-source .env
-set +a
-```
-
-Check connectivity:
-
-```sh
-uv run print-concierge printers
-uv run print-concierge archives
-uv run print-concierge status 1
-```
-
-Search for models:
-
-```sh
-uv run print-concierge search "headphone holder" --limit 5
-```
-
-Check public import readiness:
-
-```sh
-uv run print-concierge import-status
-uv run print-concierge slicer-presets
-```
-
-Prepare a plan from a trusted Bambuddy archive item:
-
-```sh
-uv run print-concierge prepare \
-  --archive-id 8 \
-  --printer-id 1 \
-  --material PLA \
-  --profile 0.2mm
-```
-
-`prepare` does not queue a print. It only creates a plan.
-
-Create a pending request from the plan JSON, inspect it, then queue that specific request:
-
-```sh
-PLAN_JSON="$(uv run print-concierge prepare --archive-id 8 --printer-id 1 --material PLA --profile 0.2mm)"
-REQUEST_JSON="$(uv run print-concierge request-print --plan-json "$PLAN_JSON")"
-REQUEST_ID="$(python -c 'import json,sys; print(json.load(sys.stdin)["request_id"])' <<< "$REQUEST_JSON")"
-
-uv run print-concierge approvals show "$REQUEST_ID"
-uv run print-concierge queue-request "$REQUEST_ID"
-```
-
-The older local admin shortcut still exists for manual workflows:
-
-```sh
-uv run print-concierge approvals approve "$REQUEST_ID" --queue
-```
-
-## MCP Server
-
-Start the MCP server from the repository:
-
-```sh
-set -a
-source .env
-set +a
-
-uv run print-concierge-mcp
-```
-
-Example MCP client configuration:
+Add to Claude Desktop, Claude Code, Cursor, Codex, Hermes, or OpenClaw:
 
 ```json
 {
   "mcpServers": {
     "print-concierge": {
-      "command": "uv",
-      "args": ["run", "print-concierge-mcp"],
+      "command": "print-concierge-mcp",
       "env": {
-        "BAMBUDDY_BASE_URL": "http://YOUR-BAMBUDDY-HOST:8000",
-        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}"
+        "BAMBUDDY_BASE_URL": "http://127.0.0.1:8000",
+        "BAMBUDDY_API_KEY": "${BAMBUDDY_API_KEY}",
+        "PRINT_CONCIERGE_APPROVAL_MODE": "host_confirm"
       }
     }
   }
 }
 ```
 
-For host-specific skill packages, see [`docs/installable-skills.md`](docs/installable-skills.md).
+Or zero-install directly from a clone: `"command": "python3"`, `"args": ["-m", "print_concierge.mcp"]`, with `"PYTHONPATH": "/path/to/print-concierge/src"` in `"env"`.
 
-MCP hosts should mark `queue_print_request(request_id)` as sensitive printer-control authority and require per-call confirmation. Auto-approval is appropriate only in isolated sandbox/demo mode or tightly controlled operator profiles.
+### The 12 Curated MCP Tools
 
-## Agent Workflow
+| Tool | Annotations | Purpose |
+| --- | --- | --- |
+| `list_printers` | `readOnlyHint` | List Bambuddy printers (redacted) |
+| `get_printer_status` | `readOnlyHint` | Read printer state and active task |
+| `get_printer_snapshot` | `readOnlyHint` | Fetch snapshot metadata + SHA-256 (no camera URLs) |
+| `list_slicer_presets` | `readOnlyHint` | List Bambuddy printer/process/filament presets |
+| `search_archive_or_models` | `readOnlyHint`, `openWorldHint` | Concurrent Bambuddy archive + Printables search with `provider_errors` |
+| `get_public_import_status` | `readOnlyHint` | Check MakerWorld download readiness |
+| `import_public_candidate` | `destructiveHint=false`, `openWorldHint` | Import/verify public models into Bambuddy library |
+| `prepare_print_plan` | `readOnlyHint` | Build immutable, backend-verified plan from `archive_id` or `library_file_id` |
+| `create_print_request` | `destructiveHint=false` | Store a pending request bound to the plan hash |
+| `get_print_request_status` | `readOnlyHint` | Inspect request state and queued job ID |
+| `queue_print_request` | **`destructiveHint=true`** | **Only** printer-queueing tool; submits an existing request (`manual_start=true`) |
+| `get_job_status` | `readOnlyHint` | Poll queued job status |
 
-A typical agent flow should use the tools in this order:
+See [`docs/installable-skills.md`](docs/installable-skills.md) for host-specific skill packages and [`docs/setup.md`](docs/setup.md) for full setup details.
 
-1. `search_archive_or_models(query, limit)`
-2. User selects a candidate.
-3. If the candidate is public, call `import_public_candidate(...)` first.
-4. `list_printers()` and `get_printer_status(printer_id)`
-5. `prepare_print_plan(...)`
-6. `create_print_request(plan)`
-7. The user reviews the exact plan/request in the client.
-8. After explicit user confirmation, call `queue_print_request(request_id)`.
-9. Poll `get_print_request_status(request_id)`, then `get_job_status(job_id)` after the request reports a queued job.
+## Docker Quickstart
 
-Do not load broad Bambuddy MCP tools into the same production agent profile. The safety value of Print Concierge comes from keeping all agent actions inside the curated workflow.
-
-## Public Model Imports
-
-Public search results are discovery candidates until they resolve to a verified Bambuddy library item.
-
-Supported import paths:
-
-- MakerWorld: uses Bambuddy's MakerWorld import integration.
-- Printables and Thingiverse: require a trusted direct file URL from the provider domain.
-- Already-sliced files: verified directly as `gcode` or `gcode.3mf`.
-- STL/source files: uploaded to Bambuddy, sliced with explicit preset refs from `list_slicer_presets`, then verified as sliced output before planning.
-
-Page-only search results remain discovery-only until a trusted file URL is available.
-
-## Safety Model
-
-Print Concierge treats agent clients as untrusted planners. Backend code owns the policy boundary.
-
-The queueing path requires:
-
-- a trusted Bambuddy archive or imported library file;
-- a file hash;
-- printer, material, and profile details;
-- a deterministic plan hash;
-- a user/session binding;
-- a pending print request;
-- a scoped request queue action, `queue_print_request(request_id)`, after explicit user confirmation.
-
-The agent never receives raw Bambuddy queue, start, pause, cancel, or broad printer-control tools through Print Concierge. `queue_print_request` can only submit a stored request whose immutable plan still matches the queued payload. The queue path is policy-gated, audited, capability-mode controlled, and manual-start by default, so queueing and physical print start are separate steps. Emergency pause and cancel controls remain in Bambuddy for this version.
-
-## Configuration Reference
-
-Common environment variables:
+The Alpine image copies `src/print_concierge` directly (zero `pip` install) and runs as non-root user `concierge` (UID 1000):
 
 ```sh
-BAMBUDDY_BASE_URL=http://YOUR-BAMBUDDY-HOST:8000
-BAMBUDDY_API_KEY=replace-with-a-least-privilege-token
-PRINT_CONCIERGE_STATE_DB=~/.print-concierge/state.sqlite3
-PRINT_CONCIERGE_AUDIT_LOG=~/.print-concierge/audit.jsonl
-PRINT_CONCIERGE_BAMBUDDY_BACKEND=real
-PRINT_CONCIERGE_BAMBUDDY_MANUAL_START=true
-PRINT_CONCIERGE_CAPABILITY_MODE=queue_enabled
-PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_ENABLED=true
-PRINT_CONCIERGE_PUBLIC_IMPORT_MAX_BYTES=157286400
-PRINT_CONCIERGE_PUBLIC_IMPORT_SLICE_WAIT_SECONDS=300
+docker build -t print-concierge .
+docker run --rm -e PRINT_CONCIERGE_BAMBUDDY_BACKEND=sandbox print-concierge printers
 ```
 
-Set `PRINT_CONCIERGE_BAMBUDDY_BACKEND=sandbox` for a no-hardware demo client with fixture printer/archive data.
+For Compose with Bambuddy, copy [`docker-compose.example.yml`](docker-compose.example.yml) and set `BAMBUDDY_API_KEY`.
 
-Audit logging is on by default. If `PRINT_CONCIERGE_AUDIT_LOG` is unset, Print Concierge writes `audit.jsonl` beside the local state database. Set it to `off` only for throwaway local experiments.
+## Configuration
 
-Optional external search configuration:
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BAMBUDDY_BASE_URL` | — | Bambuddy HTTP URL (e.g. `http://127.0.0.1:8000`) |
+| `BAMBUDDY_API_KEY` | — | Least-privilege Bambuddy API key |
+| `PRINT_CONCIERGE_BAMBUDDY_BACKEND` | `real` | `real` or `sandbox` (offline fixture mode) |
+| `PRINT_CONCIERGE_BAMBUDDY_MANUAL_START` | `true` | Queue jobs in manual-start mode |
+| `PRINT_CONCIERGE_CAPABILITY_MODE` | `queue_enabled` | `search_only`, `prepare_only`, `queue_enabled`, or `admin` |
+| `PRINT_CONCIERGE_APPROVAL_MODE` | `host_confirm` | `host_confirm` (MCP prompt) or `local_cli` (out-of-band CLI approval) |
+| `PRINT_CONCIERGE_STATE_DB` | `~/.print-concierge/state.sqlite3` | WAL SQLite state DB (`0700` dir, `0600` file) |
+| `PRINT_CONCIERGE_AUDIT_LOG` | `<db_dir>/audit.jsonl` | Redacted append-only JSONL audit log (`off` to disable) |
+| `PRINT_CONCIERGE_PUBLIC_WEB_SEARCH_BACKEND` | `printables` | Public search backend (`printables`, `3dsearch`, `site-search`) |
+| `PRINT_CONCIERGE_PUBLIC_IMPORT_MAX_BYTES` | `157286400` | Max streaming download size (150 MB) |
+| `PRINT_CONCIERGE_MAX_DURATION_MINUTES` | `480` | High-duration risk threshold (8h) |
 
-```sh
-PRINT_CONCIERGE_MAKERWORLD_SEARCH_URL=https://search.example/makerworld?q={query}
-PRINT_CONCIERGE_PRINTABLES_SEARCH_URL=https://search.example/printables?q={query}
-PRINT_CONCIERGE_EXTERNAL_SEARCH_PROVIDERS=[{"name":"thangs","url":"https://search.example/thangs?q={query}","result_path":"items"}]
-```
+Additional policy allowlists (`PRINT_CONCIERGE_ALLOWED_USERS`, `PRINT_CONCIERGE_ALLOWED_CHATS`, `PRINT_CONCIERGE_ALLOWED_PRINTERS`, `PRINT_CONCIERGE_ALLOW_RAW_GCODE`, `PRINT_CONCIERGE_DENY_LONG_DURATION_JOBS`, `PRINT_CONCIERGE_REQUIRE_SNAPSHOT_FOR_REMOTE`) are documented in [`.env.example`](.env.example).
 
-More detailed setup instructions are in [`docs/setup.md`](docs/setup.md).
+## What's New in v0.2
 
-## Project Structure
+- **Zero runtime dependencies**: Rebuilt on Python 3.11+ stdlib with a pooled keep-alive HTTP client and built-in stdio JSON-RPC 2.0 MCP server with MCP Tool Annotations.
+- **Native Printables search**: Default `PrintablesGraphQLProvider` returning ratings, downloads, authors, licenses, and discovery URLs alongside concurrent local archive search and explicit `provider_errors`.
+- **Two approval modes**: Default `host_confirm` (signaled via `destructiveHint=True`) plus strict out-of-band `local_cli` approval.
+- **Stronger policy & safety checks**: Backend-verified `prepare_print_plan` (fetches fresh Bambuddy metadata, rejects local file paths/bytes), nested bare `.gcode` detection (while allowing `.gcode.3mf`), open-frame high-temp material warnings (e.g. ABS/ASA on A1/A1 mini), `get_printer_snapshot` metadata+SHA-256 tool, and bounded streaming imports via `SpooledTemporaryFile`.
 
-- [`src/print_concierge`](src/print_concierge) - application code
-- [`tests`](tests) - unit and workflow tests
-- [`skills/print-concierge`](skills/print-concierge) - canonical skill package
-- [`packages`](packages) - host-specific shims
-- [`docs`](docs) - setup, security, and release notes
+## Documentation & Security
 
-## Development
-
-Install development dependencies:
-
-```sh
-uv sync --extra dev --extra mcp
-```
-
-Run checks:
-
-```sh
-uv run pytest
-uv run python -m compileall -q src
-uv build
-uvx bandit -r src
-uvx pip-audit .
-git diff --check
-```
-
-## Security
-
-See [`SECURITY.md`](SECURITY.md) and [`docs/security-review.md`](docs/security-review.md).
-
-If you find a security issue, do not include printer credentials, API keys, serial numbers, access codes, camera URLs, or private network details in public reports.
+- [`SECURITY.md`](SECURITY.md) — threat model, approval modes, and credential redaction
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — zero-dependency components and data flow
+- [`docs/setup.md`](docs/setup.md) — CLI, MCP, Docker, and policy setup
+- [`docs/installable-skills.md`](docs/installable-skills.md) — universal skill and host shims
+- [`docs/security-review.md`](docs/security-review.md) — v0.2 security review and residual risks
+- [`ROADMAP.md`](ROADMAP.md) — completed milestones and next steps

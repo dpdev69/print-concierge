@@ -1,21 +1,25 @@
 name: print-concierge
-version: 0.1.0
-description: Hermes shim for safe Print Concierge MCP workflows.
+version: 0.2.0
+description: Hermes shim for zero-dependency Print Concierge MCP workflows.
 canonical_skill: ../../skills/print-concierge/SKILL.md
 entrypoint: handler.js
 mcp:
   server: print-concierge
-  command: uv
-  args:
-    - run
-    - print-concierge-mcp
+  command: print-concierge-mcp
+  args: []
+  zero_install_fallback:
+    command: python3
+    args:
+      - -m
+      - print_concierge.mcp
 tools:
+  - list_printers
+  - get_printer_status
+  - get_printer_snapshot
+  - list_slicer_presets
   - search_archive_or_models
   - get_public_import_status
   - import_public_candidate
-  - list_slicer_presets
-  - list_printers
-  - get_printer_status
   - prepare_print_plan
   - create_print_request
   - get_print_request_status
@@ -24,10 +28,13 @@ tools:
 safety:
   user_confirmation_before_queue: required
   one_sensitive_scoped_tool: queue_print_request(request_id)
+  destructive_hint_tools:
+    - queue_print_request
+  approval_modes:
+    - host_confirm
+    - local_cli
   scoped_queue_request_only: true
-  raw_queue_start_tools: forbidden
-  raw_bambuddy_queue_start_pause_cancel_tools: forbidden
-  mcp_host_per_call_confirmation: required
+  raw_bambuddy_start_pause_cancel_endpoints: absent
   policy_gated: true
   audited: true
   capability_mode_controlled: true
@@ -36,4 +43,3 @@ safety:
   untrusted_model_metadata: true
   do_not_expose: Bambuddy credentials, tokens, serial numbers, access codes, camera URLs
   least_privilege: true
-  no_direct_start: true

@@ -4,6 +4,14 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
+_PRESERVED_METADATA_FIELDS = (
+    "file_type",
+    "estimated_minutes",
+    "print_time_seconds",
+    "estimated_grams",
+    "filament_used_grams",
+)
+
 
 @dataclass(frozen=True)
 class ModelSearchResult:
@@ -46,6 +54,24 @@ class ModelSearchResult:
         return payload
 
 
+@dataclass(frozen=True)
+class SearchReport:
+    results: Tuple[ModelSearchResult, ...]
+    provider_errors: Tuple[dict[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "results": [item.to_dict() for item in self.results],
+            "provider_errors": [dict(err) for err in self.provider_errors],
+        }
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "results": [item.to_public_dict() for item in self.results],
+            "provider_errors": [dict(err) for err in self.provider_errors],
+        }
+
+
 class SearchProvider(ABC):
     provider_name: str
 
@@ -66,7 +92,11 @@ def normalize_result(provider: str, raw: Mapping[str, Any]) -> ModelSearchResult
     archive_id = _first_text(raw, "archive_id", "archiveId")
     model_id = _first_text(raw, "model_id", "modelId")
     file_name = _file_text(raw, "name") or _first_text(raw, "file_name", "filename")
-    file_hash = _file_text(raw, "sha256") or _file_text(raw, "hash") or _first_text(raw, "file_hash", "content_hash", "sha256", "hash")
+    file_hash = (
+        _file_text(raw, "sha256")
+        or _file_text(raw, "hash")
+        or _first_text(raw, "file_hash", "content_hash", "sha256", "hash")
+    )
 
     warnings = []
     if not license_name:
@@ -75,6 +105,18 @@ def normalize_result(provider: str, raw: Mapping[str, Any]) -> ModelSearchResult
         warnings.append("missing_profile")
     if not source:
         warnings.append("missing_source")
+
+    metadata: dict[str, Any] = {"raw": dict(raw)}
+    nested_meta = raw.get("metadata") if isinstance(raw.get("metadata"), Mapping) else {}
+    nested_file = raw.get("file") if isinstance(raw.get("file"), Mapping) else {}
+    for key in _PRESERVED_METADATA_FIELDS:
+        value = raw.get(key)
+        if value is None:
+            value = nested_meta.get(key)
+        if value is None and key == "file_type":
+            value = nested_file.get("file_type") or nested_file.get("type")
+        if value is not None and value != "":
+            metadata[key] = value
 
     return ModelSearchResult(
         provider=str(provider),
@@ -89,7 +131,7 @@ def normalize_result(provider: str, raw: Mapping[str, Any]) -> ModelSearchResult
         file_name=file_name,
         file_hash=file_hash,
         warnings=tuple(warnings),
-        metadata={"raw": dict(raw)},
+        metadata=metadata,
     )
 
 
